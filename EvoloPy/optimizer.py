@@ -19,6 +19,13 @@ import EvoloPy.optimizers.HHO as hho
 import EvoloPy.optimizers.SCA as sca
 import EvoloPy.optimizers.JAYA as jaya
 import EvoloPy.optimizers.DE as de
+import EvoloPy.optimizers.CMAES as cmaes
+import EvoloPy.optimizers.LSHADE as lshade
+import EvoloPy.optimizers.JSO as jso
+import EvoloPy.optimizers.LMMAES as lmmaes
+import EvoloPy.optimizers.CEM as cem
+import EvoloPy.optimizers.SNES as snes
+import EvoloPy.optimizers.TPE as tpe
 from EvoloPy import benchmarks
 from EvoloPy.solution import solution
 from EvoloPy.parallel_utils import run_optimizer_parallel, detect_hardware
@@ -68,6 +75,20 @@ def selector(algo, func_details, popSize, Iter):
         sol = jaya.JAYA(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
     elif algo == "DE":
         sol = de.DE(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
+    elif algo == "CMAES":
+        sol = cmaes.CMAES(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
+    elif algo == "LSHADE":
+        sol = lshade.LSHADE(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
+    elif algo == "JSO":
+        sol = jso.JSO(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
+    elif algo == "LMMAES":
+        sol = lmmaes.LMMAES(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
+    elif algo == "CEM":
+        sol = cem.CEM(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
+    elif algo == "SNES":
+        sol = snes.SNES(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
+    elif algo == "TPE":
+        sol = tpe.TPE(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
     else:
         return None
     return sol
@@ -111,6 +132,20 @@ def get_optimizer_function(algo):
         return jaya.JAYA
     elif algo == "DE":
         return de.DE
+    elif algo == "CMAES":
+        return cmaes.CMAES
+    elif algo == "LSHADE":
+        return lshade.LSHADE
+    elif algo == "JSO":
+        return jso.JSO
+    elif algo == "LMMAES":
+        return lmmaes.LMMAES
+    elif algo == "CEM":
+        return cem.CEM
+    elif algo == "SNES":
+        return snes.SNES
+    elif algo == "TPE":
+        return tpe.TPE
     else:
         return None
 

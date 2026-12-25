@@ -8,11 +8,11 @@
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.6+](https://img.shields.io/badge/python-3.6+-blue.svg)](https://www.python.org/downloads/release/python-360/)
 
-EvoloPy is a powerful, easy-to-use optimization library featuring 14 nature-inspired algorithms, performance visualizations, and parallel processing capabilities. Version 4.0 introduces enhanced output organization, better bounds handling, and improved result reporting.
+EvoloPy is a powerful, easy-to-use optimization library featuring 21 nature-inspired and modern black-box optimization algorithms, performance visualizations, and parallel processing capabilities. Version 4.0 introduces enhanced output organization, better bounds handling, and improved result reporting.
 
 ## ✨ Features
 
-- 🔍 **14 Optimizers**: PSO, GWO, MVO, and more
+- 🔍 **21 Optimizers**: PSO, GWO, MVO, CMAES, LSHADE, JSO, TPE, and more
 - 🚀 **Parallel Processing**: Multi-core CPU and GPU acceleration (v3.0+) 
 - 📊 **Visualization Tools**: Convergence curves and performance comparisons
 - 🔧 **Simple API**: Consistent interface across all algorithms
@@ -212,6 +212,13 @@ evolopy --optimizer PSO --function F1 --no-export-boxplot --no-export-details
 | SCA          | Sine Cosine Algorithm            |
 | JAYA         | JAYA Algorithm                   |
 | DE           | Differential Evolution           |
+| CMAES        | Covariance Matrix Adaptation Evolution Strategy |
+| LSHADE       | L-SHADE (Success-History Adaptive DE with LPSR) |
+| JSO          | jSO Algorithm                    |
+| LMMAES       | Limited-Memory Matrix Adaptation Evolution Strategy |
+| CEM          | Cross-Entropy Method             |
+| SNES         | Separable Natural Evolution Strategies |
+| TPE          | Tree-structured Parzen Estimator |
 
 ## 🧠 Optimization Algorithms in Detail
 
@@ -374,6 +381,93 @@ evolopy --optimizer PSO --function F1 --no-export-boxplot --no-export-details
 - **Process**: Creates new candidate solutions by combining existing ones with weighted differences
 - **Strengths**: Effective for continuous function optimization, robust to noise
 - **Ideal For**: Continuous nonlinear, non-differentiable, multimodal optimization problems
+
+### CMAES (Covariance Matrix Adaptation Evolution Strategy)
+- **Foundation**: Multivariate Gaussian evolution strategy with second-order covariance adaptation
+- **Year**: 2001 (tutorial 2016)
+- **Developers**: Hansen and Ostermeier
+- **Key Parameters**:
+  - Initial step size (sigma): Scales exploration in normalized search space
+  - Recombination weights and effective population size (mu_eff): Derived from population size
+  - Learning rates (c_sigma, c_c, c_1, c_mu) and damping (d_sigma): Govern path and covariance updates
+- **Process**: Samples candidates from an adapted multivariate normal distribution using eigendecomposition, updates evolution paths, combines rank-1 and rank-mu covariance updates, and adapts global step size via cumulative step-size adaptation (CSA)
+- **Strengths**: Invariant to monotone transformations and rotation, excels on ill-conditioned and non-separable continuous landscapes
+- **Ideal For**: Low- to medium-dimensional smooth, rugged, or strongly coupled continuous black-box optimization
+
+### LSHADE (Success-History Based Adaptive Differential Evolution with LPSR)
+- **Foundation**: Self-adaptive Differential Evolution with historical parameter memory and linear population size reduction
+- **Year**: 2014
+- **Developers**: Tanabe and Fukunaga
+- **Key Parameters**:
+  - Memory size (H): Number of historical slots for scale factor (F) and crossover rate (CR)
+  - Greedy fraction (p_best_rate): Fraction of top individuals eligible for `current-to-pbest/1`
+  - Archive rate: External archive size multiplier relative to current population size
+  - Minimum population size (N_min): Lower bound for linear population size reduction (LPSR)
+- **Process**: Generates trial vectors with `current-to-pbest/1/bin` using Cauchy-sampled F, Normal-sampled CR, and an external archive; updates historical memories via weighted Lehmer mean and linearly shrinks population size across iterations
+- **Strengths**: Highly competitive parameter self-adaptation with strong late-stage convergence
+- **Ideal For**: Continuous real-parameter benchmarks, multimodal and shifted/rotated optimization problems
+
+### JSO (Algorithm jSO)
+- **Foundation**: Weighted variant of iL-SHADE/L-SHADE with stage-dependent control rules
+- **Year**: 2017
+- **Developers**: Brest, Maučec, and Bošković
+- **Key Parameters**:
+  - Memory size (H): 5 slots with one permanently fixed at (M_F=0.9, M_CR=0.9)
+  - Stage weights (F_w): Progress-dependent scaling (0.7*F, 0.8*F, 1.2*F)
+  - Early-stage clamping bounds on CR and F
+  - Linear p reduction (p_max to p_min) and LPSR down to N_min
+- **Process**: Applies `current-to-pbest-w/1/bin` mutation with stage-dependent clamping of F, CR, and p, smoothed weighted Lehmer memory updates, an external archive, and linear population size reduction
+- **Strengths**: Improved balance between early exploration and late exploitation over standard L-SHADE
+- **Ideal For**: High-precision real-parameter global optimization across diverse continuous landscapes
+
+### LMMAES (Limited-Memory Matrix Adaptation Evolution Strategy)
+- **Foundation**: Low-rank matrix adaptation evolution strategy without eigendecomposition
+- **Year**: 2019
+- **Developers**: Loshchilov, Glasmachers, and Beyer
+- **Key Parameters**:
+  - Memory size (m): Number of evolution path vectors stored (`4 + floor(3 * ln(d))`)
+  - Learning rates (c_d, c_c, c_sigma): Govern transformation, path, and step-size adaptation
+  - Initial step size (sigma): Controls normalized search radius
+- **Process**: Transforms isotropic Gaussian samples through `m` rank-1 evolution path vectors in O(m * d) time per candidate, updates isotropic path and path matrix with rank-based recombination weights, and adapts step size exponentially
+- **Strengths**: Captures directional correlations with linear-to-quasi-linear memory and compute instead of O(d^3) eigendecomposition
+- **Ideal For**: Medium- to high-dimensional non-separable continuous optimization
+
+### CEM (Cross-Entropy Method)
+- **Foundation**: Rare-event importance sampling and elite-set maximum likelihood estimation
+- **Year**: 1999 (tutorial 2005)
+- **Developers**: Rubinstein; de Boer, Kroese, Mannor, and Rubinstein
+- **Key Parameters**:
+  - Elite fraction (elite_frac): Proportion of top candidates used to refit the distribution
+  - Smoothing factor (alpha): Exponential smoothing weight for mean and variance updates
+  - Variance floor (var_floor): Prevents premature collapse of diagonal variances
+- **Process**: Draws samples from a diagonal Gaussian in normalized space, selects the top elite subset, and updates mean and variance via exponentially smoothed maximum likelihood estimates
+- **Strengths**: Simple, robust, fast to implement, and easy to tune
+- **Ideal For**: Continuous black-box optimization, policy search, and noisy objective landscapes
+
+### SNES (Separable Natural Evolution Strategies)
+- **Foundation**: Natural gradient ascent along the Fisher information metric for factorized Gaussians
+- **Year**: 2011
+- **Developers**: Schaul, Glasmachers, and Schmidhuber
+- **Key Parameters**:
+  - Mean learning rate (eta_mu): Step size for mean updates
+  - Standard deviation learning rate (eta_sigma): Dimension-scaled step size for log-std updates
+  - Initial standard deviation (init_std): Starting scale in normalized search space
+- **Process**: Evaluates Gaussian perturbations, assigns zero-sum rank-based fitness-shaping utilities, and updates the mean and diagonal log-standard deviations using exact separable natural gradients
+- **Strengths**: Scales linearly with dimension, invariant to strictly monotonic fitness transformations
+- **Ideal For**: High-dimensional separable or moderately coupled continuous optimization problems
+
+### TPE (Tree-structured Parzen Estimator)
+- **Foundation**: Sequential model-based Bayesian optimization modeling p(x|y) via Parzen density estimators
+- **Year**: 2011 (analysis 2023)
+- **Developers**: Bergstra, Bardenet, Bengio, and Kégl; Watanabe
+- **Key Parameters**:
+  - Startup evaluations (n_startup): Initial uniform random exploration budget
+  - Good quantile (gamma_quantile): Fraction of top observations forming good density l(x)
+  - Bounded history window (max_history): Caps retained observations for fast density scoring
+  - Uniform prior weight (prior_weight) and bandwidth bounds (bw_floor, bw_ceil)
+- **Process**: Splits finite observations into good l(x) and bad g(x) subsets, fits per-dimension 1D Gaussian mixture Parzen estimators with a uniform prior in pure NumPy, samples candidates from l(x), and evaluates those maximizing the log-density ratio log l(x) - log g(x)
+- **Strengths**: Sample-efficient surrogate guidance without SciPy or matrix inversions
+- **Ideal For**: Expensive black-box evaluations and hyperparameter tuning tasks
 
 ## 🛠️ How to Optimize Your Own Function
 
