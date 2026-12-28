@@ -46,7 +46,10 @@ def LMMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
     m = max(1, 4 + int(math.floor(3.0 * math.log(max(1, dim)))))
     c_sigma = (mu_eff + 2.0) / (d + mu_eff + 5.0)
     c_d = np.array(
-        [min(0.5, 1.0 / ((1.5 ** j) * max(d, 2.0))) for j in range(m)],
+        [
+            min(0.5, 1.0 / ((1.5 ** j) * max(d, float(lam), 2.0)))
+            for j in range(m)
+        ],
         dtype=float,
     )
     c_c = np.array(
@@ -55,7 +58,9 @@ def LMMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
     )
     sigma = 0.3
     sigma_min = 1e-12
-    sigma_max = 10.0
+    sigma_max = 0.5
+    max_norm = 2.5 * math.sqrt(d)
+    max_sample_norm = 3.0 * math.sqrt(d)
 
     s = solution()
     convergence = np.zeros(iters, dtype=float)
@@ -81,7 +86,15 @@ def LMMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
             proj = D_samples @ M[j]
             D_samples = (1.0 - c_d[j]) * D_samples + c_d[j] * np.outer(proj, M[j])
 
-        U_clipped = np.clip(mean + sigma * D_samples, 0.0, 1.0)
+        sample_norms = np.linalg.norm(D_samples, axis=1)
+        excess = sample_norms > max_sample_norm
+        if np.any(excess):
+            D_samples[excess] *= (
+                max_sample_norm / sample_norms[excess]
+            )[:, np.newaxis]
+
+        U_raw = mean + sigma * D_samples
+        U_clipped = np.clip(U_raw, 0.0, 1.0)
         X = np.clip(lb + U_clipped * span, lb, ub)
 
         fitness = np.empty(lam, dtype=float)
@@ -104,16 +117,27 @@ def LMMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
                 w = weights[:k] / np.sum(weights[:k])
                 mu_eff_cur = 1.0 / float(np.sum(w ** 2))
 
+            mean_old = mean.copy()
             mean = np.clip(
                 np.sum(w[:, np.newaxis] * U_clipped[sel], axis=0), 0.0, 1.0
             )
-            z_w = np.sum(w[:, np.newaxis] * Z[sel], axis=0)
+            sel_raw = U_raw[sel]
+            clip_ratio = float(np.mean((sel_raw < 0.0) | (sel_raw > 1.0)))
+            if clip_ratio > 0.15:
+                raw_step = sel_raw - mean_old
+                real_step = U_clipped[sel] - mean_old
+                nonzero = np.abs(raw_step) > 1e-12
+                safe_denom = np.where(nonzero, raw_step, 1.0)
+                step_ratio = np.where(nonzero, real_step / safe_denom, 1.0)
+                step_ratio = np.clip(step_ratio, 0.0, 1.0)
+                z_w = np.sum(w[:, np.newaxis] * (Z[sel] * step_ratio), axis=0)
+            else:
+                z_w = np.sum(w[:, np.newaxis] * Z[sel], axis=0)
             p_sigma = (
                 (1.0 - c_sigma) * p_sigma
                 + math.sqrt(mu_eff_cur * c_sigma * (2.0 - c_sigma)) * z_w
             )
 
-            max_norm = 10.0 * math.sqrt(d)
             for j in range(m):
                 M[j] = (
                     (1.0 - c_c[j]) * M[j]
@@ -130,10 +154,12 @@ def LMMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
             exp_arg = float(
                 np.clip(
                     (c_sigma / 2.0) * (float(np.dot(p_sigma, p_sigma)) / d - 1.0),
-                    -1.0,
-                    1.0,
+                    -0.5,
+                    0.5,
                 )
             )
+            if clip_ratio > 0.25 and exp_arg > 0.0:
+                exp_arg = 0.0
             sigma = float(np.clip(sigma * math.exp(exp_arg), sigma_min, sigma_max))
             t_step += 1
 

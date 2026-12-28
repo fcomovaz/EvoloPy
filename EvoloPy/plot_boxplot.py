@@ -69,13 +69,13 @@ def run_comparison(optimizers, objective_func, all_final_fitness, directory=""):
 
     plt.figure(figsize=(10, 6))
 
-    bp = plt.boxplot(all_final_fitness, patch_artist=True, labels=optimizers)
+    bp = plt.boxplot(all_final_fitness, patch_artist=True)
 
     colors = ['lightblue', 'lightgreen', 'lightpink', 'lightyellow',
               'lightcyan', 'lightsalmon', 'lightcoral', 'lightgray']
 
-    for box, color in zip(bp['boxes'], colors[:len(all_final_fitness)]):
-        box.set(color='blue', facecolor=color)
+    for idx, box in enumerate(bp['boxes']):
+        box.set(color='blue', facecolor=colors[idx % len(colors)])
 
     plt.setp(bp['medians'], color='red')
     plt.setp(bp['whiskers'], color='black')
@@ -83,7 +83,7 @@ def run_comparison(optimizers, objective_func, all_final_fitness, directory=""):
 
     plt.ylabel('Final Fitness Value')
     plt.title(f'Algorithm Comparison on {objective_func}')
-    plt.xticks(rotation=45)
+    plt.xticks(range(1, len(optimizers) + 1), optimizers, rotation=45, ha='right')
     plt.grid(axis='y', linestyle='--', alpha=0.7)
 
     filename = f"{directory}boxplot.png"
