@@ -26,6 +26,14 @@ import EvoloPy.optimizers.LMMAES as lmmaes
 import EvoloPy.optimizers.CEM as cem
 import EvoloPy.optimizers.SNES as snes
 import EvoloPy.optimizers.TPE as tpe
+import EvoloPy.optimizers.CBO as cbo
+import EvoloPy.optimizers.DYCORS as dycors
+import EvoloPy.optimizers.TURBO as turbo
+import EvoloPy.optimizers.BIPOP_CMAES as bipop_cmaes
+import EvoloPy.optimizers.PTSA as ptsa
+import EvoloPy.optimizers.PGPE as pgpe
+import EvoloPy.optimizers.SHADE_ILS as shade_ils
+import EvoloPy.optimizers.DIRECT as direct
 from EvoloPy import benchmarks
 from EvoloPy.solution import solution
 from EvoloPy.parallel_utils import run_optimizer_parallel, detect_hardware
@@ -89,6 +97,22 @@ def selector(algo, func_details, popSize, Iter):
         sol = snes.SNES(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
     elif algo == "TPE":
         sol = tpe.TPE(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
+    elif algo == "CBO":
+        sol = cbo.CBO(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
+    elif algo == "DYCORS":
+        sol = dycors.DYCORS(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
+    elif algo == "TURBO":
+        sol = turbo.TURBO(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
+    elif algo == "BIPOP_CMAES":
+        sol = bipop_cmaes.BIPOP_CMAES(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
+    elif algo == "PTSA":
+        sol = ptsa.PTSA(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
+    elif algo == "PGPE":
+        sol = pgpe.PGPE(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
+    elif algo == "SHADE_ILS":
+        sol = shade_ils.SHADE_ILS(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
+    elif algo == "DIRECT":
+        sol = direct.DIRECT(getattr(benchmarks, function_name), lb, ub, dim, popSize, Iter)
     else:
         return None
     return sol
@@ -146,6 +170,22 @@ def get_optimizer_function(algo):
         return snes.SNES
     elif algo == "TPE":
         return tpe.TPE
+    elif algo == "CBO":
+        return cbo.CBO
+    elif algo == "DYCORS":
+        return dycors.DYCORS
+    elif algo == "TURBO":
+        return turbo.TURBO
+    elif algo == "BIPOP_CMAES":
+        return bipop_cmaes.BIPOP_CMAES
+    elif algo == "PTSA":
+        return ptsa.PTSA
+    elif algo == "PGPE":
+        return pgpe.PGPE
+    elif algo == "SHADE_ILS":
+        return shade_ils.SHADE_ILS
+    elif algo == "DIRECT":
+        return direct.DIRECT
     else:
         return None
 

@@ -10,8 +10,10 @@ from `docs/optimizer_template.md`.**
 
 ## 1. Project map
 
-- `EvoloPy/optimizers/` — one module per algorithm; 14 registered: PSO, GWO,
-  MVO, MFO, CS, BAT, WOA, FFA, SSA, GA, HHO, SCA, JAYA, DE.
+- `EvoloPy/optimizers/` — one module per algorithm; 29 registered: PSO, GWO,
+  MVO, MFO, CS, BAT, WOA, FFA, SSA, GA, HHO, SCA, JAYA, DE, CMAES, LSHADE, JSO,
+  LMMAES, CEM, SNES, TPE, CBO, DYCORS, TURBO, BIPOP_CMAES, PTSA, PGPE,
+  SHADE_ILS, DIRECT.
 - `EvoloPy/benchmarks.py` — F1-F23 plus `ackley`, `rosenbrock`, `rastrigin`,
   `griewank`, and `getFunctionDetails`.
 - `EvoloPy/api.py` — public API and dynamic optimizer/benchmark registries.

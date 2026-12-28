@@ -22,7 +22,9 @@ optimizer_modules = [
     "PSO", "GWO", "MVO", "MFO", "CS", "BAT", 
     "WOA", "FFA", "SSA", "GA", "HHO", "SCA", 
     "JAYA", "DE", "CMAES", "LSHADE", "JSO",
-    "LMMAES", "CEM", "SNES", "TPE"
+    "LMMAES", "CEM", "SNES", "TPE",
+    "CBO", "DYCORS", "TURBO", "BIPOP_CMAES",
+    "PTSA", "PGPE", "SHADE_ILS", "DIRECT"
 ]
 
 # Dictionary mapping algorithm names to their functions

@@ -8,11 +8,11 @@
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.6+](https://img.shields.io/badge/python-3.6+-blue.svg)](https://www.python.org/downloads/release/python-360/)
 
-EvoloPy is a powerful, easy-to-use optimization library featuring 21 nature-inspired and modern black-box optimization algorithms, performance visualizations, and parallel processing capabilities. Version 4.0 introduces enhanced output organization, better bounds handling, and improved result reporting.
+EvoloPy is a powerful, easy-to-use optimization library featuring 29 nature-inspired and modern black-box optimization algorithms, performance visualizations, and parallel processing capabilities. Version 4.0 introduces enhanced output organization, better bounds handling, and improved result reporting.
 
 ## ✨ Features
 
-- 🔍 **21 Optimizers**: PSO, GWO, MVO, CMAES, LSHADE, JSO, TPE, and more
+- 🔍 **29 Optimizers**: Swarm, adaptive DE, evolution strategies, surrogate/Bayesian, physics-based, and deterministic global optimization
 - 🚀 **Parallel Processing**: Multi-core CPU and GPU acceleration (v3.0+) 
 - 📊 **Visualization Tools**: Convergence curves and performance comparisons
 - 🔧 **Simple API**: Consistent interface across all algorithms
@@ -196,31 +196,45 @@ evolopy --optimizer PSO --function F1 --no-export-boxplot --no-export-details
 
 ## 📋 Available Optimizers
 
-| Abbreviation | Algorithm Name                   |
-|--------------|----------------------------------|
-| PSO          | Particle Swarm Optimization      |
-| GWO          | Grey Wolf Optimizer              |
-| MVO          | Multi-Verse Optimizer            |
-| MFO          | Moth Flame Optimization          |
-| CS           | Cuckoo Search                    |
-| BAT          | Bat Algorithm                    |
-| WOA          | Whale Optimization Algorithm     |
-| FFA          | Firefly Algorithm                |
-| SSA          | Salp Swarm Algorithm             |
-| GA           | Genetic Algorithm                |
-| HHO          | Harris Hawks Optimization        |
-| SCA          | Sine Cosine Algorithm            |
-| JAYA         | JAYA Algorithm                   |
-| DE           | Differential Evolution           |
-| CMAES        | Covariance Matrix Adaptation Evolution Strategy |
-| LSHADE       | L-SHADE (Success-History Adaptive DE with LPSR) |
-| JSO          | jSO Algorithm                    |
-| LMMAES       | Limited-Memory Matrix Adaptation Evolution Strategy |
-| CEM          | Cross-Entropy Method             |
-| SNES         | Separable Natural Evolution Strategies |
-| TPE          | Tree-structured Parzen Estimator |
+| Abbreviation | Algorithm Name                                       | Paradigm |
+|--------------|------------------------------------------------------|----------|
+| PSO          | Particle Swarm Optimization                          | Classic Nature-Inspired |
+| GWO          | Grey Wolf Optimizer                                  | Classic Nature-Inspired |
+| MVO          | Multi-Verse Optimizer                                | Classic Nature-Inspired |
+| MFO          | Moth Flame Optimization                              | Classic Nature-Inspired |
+| CS           | Cuckoo Search                                        | Classic Nature-Inspired |
+| BAT          | Bat Algorithm                                        | Classic Nature-Inspired |
+| WOA          | Whale Optimization Algorithm                         | Classic Nature-Inspired |
+| FFA          | Firefly Algorithm                                    | Classic Nature-Inspired |
+| SSA          | Salp Swarm Algorithm                                 | Classic Nature-Inspired |
+| GA           | Genetic Algorithm                                    | Classic Nature-Inspired |
+| HHO          | Harris Hawks Optimization                            | Classic Nature-Inspired |
+| SCA          | Sine Cosine Algorithm                                | Classic Nature-Inspired |
+| JAYA         | JAYA Algorithm                                       | Classic Nature-Inspired |
+| DE           | Differential Evolution                               | Classic Nature-Inspired |
+| LSHADE       | L-SHADE (Success-History Adaptive DE with LPSR)      | Adaptive DE & Hybrids |
+| JSO          | jSO Algorithm                                        | Adaptive DE & Hybrids |
+| SHADE_ILS    | SHADE with Iterative Local Search                    | Adaptive DE & Hybrids |
+| CMAES        | Covariance Matrix Adaptation Evolution Strategy      | Evolution Strategies & Distribution-Based |
+| BIPOP_CMAES  | Bi-Population Active CMA-ES                          | Evolution Strategies & Distribution-Based |
+| LMMAES       | Limited-Memory Matrix Adaptation Evolution Strategy  | Evolution Strategies & Distribution-Based |
+| CEM          | Cross-Entropy Method                                 | Evolution Strategies & Distribution-Based |
+| SNES         | Separable Natural Evolution Strategies               | Evolution Strategies & Distribution-Based |
+| PGPE         | Policy Gradients with Parameter-based Exploration    | Evolution Strategies & Distribution-Based |
+| TPE          | Tree-structured Parzen Estimator                     | Surrogate, Physics & Deterministic |
+| DYCORS       | Dynamic Coordinate Search with Cubic RBF Surrogate   | Surrogate, Physics & Deterministic |
+| TURBO        | Trust Region Bayesian Optimization                   | Surrogate, Physics & Deterministic |
+| CBO          | Consensus-Based Optimization                         | Surrogate, Physics & Deterministic |
+| PTSA         | Parallel Tempering / Replica Exchange Monte Carlo    | Surrogate, Physics & Deterministic |
+| DIRECT       | Dividing Rectangles                                  | Surrogate, Physics & Deterministic |
+
+### Adding Custom Optimizers
+
+To add a new optimizer, follow the contract in [`AGENTS.md`](AGENTS.md) and start from the skeleton and test template in [`docs/optimizer_template.md`](docs/optimizer_template.md). Register it in `EvoloPy/optimizers/__init__.py`, `EvoloPy/api.py`, and `EvoloPy/optimizer.py`, then add it to the categorized table and detail sections below.
 
 ## 🧠 Optimization Algorithms in Detail
+
+> For a deeper guide in Spanish covering the intuition, exact equations implemented in EvoloPy, and a kinship table comparing which algorithms are mathematically distinct vs. variations of PSO/GWO, see [optimizers.md](optimizers.md).
 
 ### PSO (Particle Swarm Optimization)
 - **Inspiration**: Social behavior of bird flocking or fish schooling
@@ -468,6 +482,100 @@ evolopy --optimizer PSO --function F1 --no-export-boxplot --no-export-details
 - **Process**: Splits finite observations into good l(x) and bad g(x) subsets, fits per-dimension 1D Gaussian mixture Parzen estimators with a uniform prior in pure NumPy, samples candidates from l(x), and evaluates those maximizing the log-density ratio log l(x) - log g(x)
 - **Strengths**: Sample-efficient surrogate guidance without SciPy or matrix inversions
 - **Ideal For**: Expensive black-box evaluations and hyperparameter tuning tasks
+
+### CBO (Consensus-Based Optimization)
+- **Foundation**: Interacting-particle SDE with Laplace-weighted consensus attraction
+- **Year**: 2017 (anisotropic extension 2021)
+- **Developers**: Pinnau, Totzeck, Tse, and Watzenig; Carrillo, Choi, Totzeck, and Tse
+- **Key Parameters**:
+  - Inverse temperature (alpha): Anneals from 5.0 to 50.0 to sharpen consensus weighting
+  - Drift rate (lam) and step size (dt): Govern attraction strength in Euler-Maruyama updates
+  - Noise scale (sigma) and noise floor: Anneal to balance exploration and late refinement
+- **Process**: Computes log-sum-exp stabilized Laplace weights over finite particles in normalized `[0, 1]^dim` space, forms the weighted consensus point, and applies anisotropic Euler-Maruyama drift-diffusion updates
+- **Strengths**: Derivative-free, simple particle dynamics, handles non-convex landscapes
+- **Ideal For**: Continuous global optimization with smooth or moderately multimodal objectives
+
+### DYCORS (Dynamic Coordinate Search with Cubic RBF Surrogate)
+- **Foundation**: Response-surface surrogate optimization with dynamic coordinate perturbation
+- **Year**: 2013
+- **Developers**: Regis and Shoemaker
+- **Key Parameters**:
+  - Surrogate window (max_surrogate): Bounds history to 200 points (best + recent) for speed
+  - Weight cycle: Alternates surrogate-value vs. distance weights `(0.3, 0.5, 0.8, 0.95)`
+  - Step size (sigma_step): Adapts based on consecutive successes or stalls
+- **Process**: Initializes with Latin Hypercube Sampling, fits a pure-NumPy cubic RBF (`r^3`) with linear polynomial tail, perturbs coordinates around the best point with decaying probability, and greedily selects batches combining predicted fitness and minimum distance
+- **Strengths**: Strong evaluation efficiency in moderate-to-high dimensions without external libraries
+- **Ideal For**: Expensive continuous black-box optimization up to medium/high dimension
+
+### TURBO (Trust Region Bayesian Optimization)
+- **Foundation**: Local Gaussian Process surrogate optimization inside adaptive trust regions
+- **Year**: 2019
+- **Developers**: Eriksson, Pearce, Gardner, Turner, and Poloczek
+- **Key Parameters**:
+  - Trust region side length (L): Starts at 0.8, doubles on consecutive gains, halves on stalls, restarts below `0.5**7`
+  - History cap (max_history): Keeps 150 local/recent finite observations
+  - Noise variance and jitter schedule: Stabilize pure-NumPy Cholesky factorizations
+- **Process**: Fits an isotropic Matérn 5/2 GP in normalized space inside a hypercube centered on the local best point and selects batches via Cholesky-based Thompson Sampling (with LCB and uniform fallbacks)
+- **Strengths**: Scales Bayesian optimization to higher dimensions via local modeling and restarts
+- **Ideal For**: Expensive multimodal continuous optimization where global GP models become slow or over-smoothed
+
+### BIPOP_CMAES (Bi-Population Active CMA-ES)
+- **Foundation**: Active covariance matrix adaptation with alternating small/large-population restart regimes
+- **Year**: 2009 (active update 2006)
+- **Developers**: Hansen; Jastrebski and Arnold
+- **Key Parameters**:
+  - Regime budgets (budget_large, budget_small): Balance global and local restarts
+  - Large multiplier (large_mult): Accumulates up to `8 * PopSize` samples per update in large regimes
+  - Restart thresholds: Trigger on sigma bounds, condition number (`> 1e7`), or stagnation
+- **Process**: Evaluates `PopSize` candidates per iteration while accumulating batches in large regimes, applies Hansen (2016) positive and negative active rank-mu updates with PSD fallback, and alternates small local and large global restarts
+- **Strengths**: Strong robustness on ill-conditioned, rotated, and rugged multimodal problems
+- **Ideal For**: Challenging continuous benchmarks requiring both global restarts and second-order adaptation
+
+### PTSA (Parallel Tempering / Replica Exchange Monte Carlo)
+- **Foundation**: Multi-temperature Markov Chain Monte Carlo with detailed-balance replica swaps
+- **Year**: 1986 (review 2005)
+- **Developers**: Swendsen and Wang; Earl and Deem
+- **Key Parameters**:
+  - Temperature ladder: Geometric progression auto-scaled from initial finite fitness spread
+  - Proposal step sizes: Scaled by temperature with gentle Robbins-Monro acceptance adaptation
+- **Process**: Evolves `PopSize` coupled Metropolis chains across cold-to-hot temperatures in normalized space and performs alternating even/odd adjacent replica exchanges using exact detailed-balance probabilities
+- **Strengths**: Escapes deep local minima while refining promising basins in cold replicas
+- **Ideal For**: Rugged multimodal landscapes with energy barriers
+
+### PGPE (Policy Gradients with Parameter-based Exploration with ClipUp)
+- **Foundation**: Antithetic parameter-space policy gradients with velocity-clipped updates
+- **Year**: 2010 (ClipUp 2020)
+- **Developers**: Sehnke et al.; Toklu, Liskowski, and Srivastava
+- **Key Parameters**:
+  - Learning rates (center_lr, stdev_lr): Govern center and exploration-scale updates
+  - Momentum and max_speed: Control ClipUp velocity smoothing and step norm clipping
+  - Sigma bounds (sigma_min, sigma_max): Prevent premature collapse or explosion
+- **Process**: Draws symmetric antithetic perturbations `mu ± eps`, applies centered rank-based fitness shaping, updates the distribution center with ClipUp, and updates diagonal standard deviations with clipped relative steps
+- **Strengths**: Scale-invariant, fast, and variance-reduced gradient estimates without backpropagation
+- **Ideal For**: Continuous optimization and black-box policy search
+
+### SHADE_ILS (SHADE with Iterative Local Search)
+- **Foundation**: Hybrid Success-History Adaptive DE with MTS-LS1 coordinate search and restarts
+- **Year**: 2018
+- **Developers**: Molina, LaTorre, and Herrera
+- **Key Parameters**:
+  - Memory size (H), greedy fraction (p_best_rate), and archive multiplier (archive_rate): Core SHADE controls
+  - Local search period (ls_period): Runs coordinate-wise MTS-LS1 every 5 iterations
+  - Stagnation limit (stag_limit): Triggers restarts keeping the global best solution
+- **Process**: Alternates SHADE `current-to-pbest/1/bin` iterations (with weighted Lehmer mean memory and archive) with persistent coordinate-wise MTS-LS1 probing around the best solution and restarts on stagnation
+- **Strengths**: Combines global evolutionary exploration with precise coordinate-wise refinement
+- **Ideal For**: Medium- to large-scale continuous and partially separable optimization problems
+
+### DIRECT (Dividing Rectangles)
+- **Foundation**: Deterministic Lipschitzian global optimization via hyperrectangle partitioning
+- **Year**: 1993
+- **Developers**: Jones, Perttunen, and Stuckman
+- **Key Parameters**:
+  - Epsilon filter (eps): Balances local exploitation against global exploration on the lower convex hull
+  - Minimum half-width (min_hw): Prevents degenerate over-splitting
+- **Process**: Maintains hyperrectangles in normalized `[0, 1]^dim` space, selects potentially optimal rectangles using a 2D lower convex hull on `(diameter, f_val)` with Jones's epsilon filter, and deterministically trisects along the longest active dimensions
+- **Strengths**: Fully deterministic, reproducible, zero tuning of stochastic schedules
+- **Ideal For**: Low- to medium-dimensional bound-constrained global optimization requiring reproducible search
 
 ## 🛠️ How to Optimize Your Own Function
 
