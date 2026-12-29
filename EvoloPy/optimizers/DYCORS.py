@@ -28,39 +28,84 @@ def _as_bounds(bound, dim, name):
 
 
 def _latin_hypercube(n, dim):
-    points = np.empty((n, dim), dtype=float)
-    for j in range(dim):
-        perm = np.random.permutation(n)
-        points[:, j] = (perm + np.random.uniform(0.0, 1.0, n)) / float(n)
-    return np.clip(points, 0.0, 1.0)
+    u = np.random.random((n, dim))
+    u += np.argsort(np.random.random((n, dim)), axis=0)
+    u *= (1.0 / float(n))
+    np.clip(u, 0.0, 1.0, out=u)
+    return u
 
 
 def _pairwise_distances(a, b):
-    a_sq = np.sum(a * a, axis=1, keepdims=True)
-    b_sq = np.sum(b * b, axis=1, keepdims=True).T
-    dist_sq = np.maximum(a_sq + b_sq - 2.0 * (a @ b.T), 0.0)
-    return np.sqrt(dist_sq)
+    a_sq = np.einsum("ij,ij->i", a, a)[:, None]
+    b_sq = np.einsum("ij,ij->i", b, b)[None, :]
+    dist_sq = a @ b.T
+    dist_sq *= -2.0
+    dist_sq += a_sq
+    dist_sq += b_sq
+    np.maximum(dist_sq, 0.0, out=dist_sq)
+    np.sqrt(dist_sq, out=dist_sq)
+    return dist_sq
 
 
-def _select_surrogate_subset(hist_u, hist_y, max_surrogate):
+def _select_surrogate_indices(hist_y, max_surrogate):
     n = hist_y.size
-    if n <= max_surrogate:
-        return hist_u, hist_y
     half = max_surrogate // 2
-    best_idx = np.argsort(hist_y)[:half]
-    recent_idx = np.arange(n - (max_surrogate - half), n)
-    keep = np.unique(np.concatenate([best_idx, recent_idx]))
-    if keep.size < max_surrogate:
+    keep_mask = np.zeros(n, dtype=bool)
+    keep_mask[n - (max_surrogate - half):] = True
+    best_idx = np.argpartition(hist_y, half)[:half]
+    keep_mask[best_idx] = True
+    missing = max_surrogate - int(np.count_nonzero(keep_mask))
+    if missing > 0:
         order = np.argsort(hist_y)
-        mask = np.ones(n, dtype=bool)
-        mask[keep] = False
-        extra = order[mask[order]][: max_surrogate - keep.size]
-        keep = np.unique(np.concatenate([keep, extra]))
-    keep.sort()
-    return hist_u[keep], hist_y[keep]
+        extra = order[~keep_mask[order]][:missing]
+        keep_mask[extra] = True
+    return np.flatnonzero(keep_mask)
 
 
-def _fit_cubic_rbf(u_fit, y_fit):
+def _block_solve_saddle(a_mat, rhs, bs=80):
+    """Blocked Gaussian elimination avoiding OpenBLAS small-matrix thread cliff."""
+    n_total = a_mat.shape[0]
+    work = np.empty((n_total, n_total + 1), dtype=float)
+    work[:, :n_total] = a_mat
+    work[:, n_total] = rhs
+
+    for k0 in range(0, n_total, bs):
+        k1 = k0 + bs
+        if k1 > n_total:
+            k1 = n_total
+        if k1 < n_total:
+            work[k0:k1, k1:] = np.linalg.solve(
+                work[k0:k1, k0:k1], work[k0:k1, k1:]
+            )
+            work[k1:, k1:] -= work[k1:, k0:k1] @ work[k0:k1, k1:]
+        else:
+            work[k0:k1, k1:] = np.linalg.solve(
+                work[k0:k1, k0:k1], work[k0:k1, k1:]
+            )
+
+    last_start = ((n_total - 1) // bs) * bs
+    for k0 in range(last_start - bs, -1, -bs):
+        k1 = k0 + bs
+        work[k0:k1, n_total] -= work[k0:k1, k1:n_total] @ work[k1:n_total, n_total]
+
+    return work[:, n_total]
+
+
+def _solve_system(a_mat, rhs, rhs_tol):
+    if a_mat.shape[0] <= 96:
+        return np.linalg.solve(a_mat, rhs)
+    try:
+        cand = _block_solve_saddle(a_mat, rhs, bs=80)
+        if np.all(np.isfinite(cand)):
+            res = a_mat @ cand - rhs
+            if float(np.max(np.abs(res))) <= rhs_tol:
+                return cand
+    except np.linalg.LinAlgError:
+        pass
+    return np.linalg.solve(a_mat, rhs)
+
+
+def _fit_cubic_rbf(u_fit, y_fit, phi=None):
     n, d = u_fit.shape
     if n < d + 1 or d < 1:
         return None
@@ -83,23 +128,37 @@ def _fit_cubic_rbf(u_fit, y_fit):
     if not np.all(np.isfinite(y_std)):
         return None
 
-    dist_mat = _pairwise_distances(u_fit, u_fit)
-    phi = dist_mat ** 3
-    p_mat = np.hstack([np.ones((n, 1), dtype=float), u_fit])
+    if phi is None:
+        a_sq = np.einsum("ij,ij->i", u_fit, u_fit)
+        dist_sq = u_fit @ u_fit.T
+        dist_sq *= -2.0
+        dist_sq += a_sq[:, None]
+        dist_sq += a_sq[None, :]
+        np.maximum(dist_sq, 0.0, out=dist_sq)
+        dist = np.sqrt(dist_sq)
+        dist_sq *= dist
+        phi = dist_sq
+
     m = d + 1
+    n_tot = n + m
+    a_mat = np.zeros((n_tot, n_tot), dtype=float)
+    a_mat[:n, :n] = phi
+    a_mat[:n, n] = 1.0
+    a_mat[n, :n] = 1.0
+    a_mat[:n, n + 1:] = u_fit
+    a_mat[n + 1:, :n] = u_fit.T
 
-    a_mat = np.zeros((n + m, n + m), dtype=float)
-    a_mat[:n, n:] = p_mat
-    a_mat[n:, :n] = p_mat.T
-    rhs = np.zeros(n + m, dtype=float)
+    rhs = np.zeros(n_tot, dtype=float)
     rhs[:n] = y_std
+    rhs_tol = 1e-4 * (1.0 + float(np.max(np.abs(y_std))))
 
-    eye_n = np.eye(n, dtype=float)
+    diag_view = a_mat.ravel()[:: n_tot + 1][:n]
+    orig_diag = diag_view.copy()
     coeffs = None
     for reg in (1e-6, 1e-4, 1e-2):
-        a_mat[:n, :n] = phi + reg * eye_n
+        diag_view[:] = orig_diag + reg
         try:
-            cand = np.linalg.solve(a_mat, rhs)
+            cand = _solve_system(a_mat, rhs, rhs_tol)
             if np.all(np.isfinite(cand)):
                 coeffs = cand
                 break
@@ -107,7 +166,7 @@ def _fit_cubic_rbf(u_fit, y_fit):
             continue
 
     if coeffs is None:
-        a_mat[:n, :n] = phi + 1e-2 * eye_n
+        diag_view[:] = orig_diag + 1e-2
         try:
             cand = np.linalg.lstsq(a_mat, rhs, rcond=None)[0]
             if np.all(np.isfinite(cand)):
@@ -121,23 +180,28 @@ def _fit_cubic_rbf(u_fit, y_fit):
 def _generate_candidates(u_best_active, n_cand, p_perturb, sigma_step):
     d_active = u_best_active.size
     cand = np.tile(u_best_active, (n_cand, 1))
-    if d_active == 1:
-        mask = np.ones((n_cand, 1), dtype=bool)
+
+    sigmas_1d = np.full(n_cand, sigma_step, dtype=float)
+    n_wide = max(1, n_cand // 10)
+    sigmas_1d[:n_wide] = min(0.4, 2.0 * sigma_step)
+
+    if d_active == 1 or p_perturb >= 1.0:
+        cand += np.random.standard_normal((n_cand, d_active)) * sigmas_1d[:, None]
     else:
         mask = np.random.random((n_cand, d_active)) < p_perturb
         empty_rows = ~np.any(mask, axis=1)
         if np.any(empty_rows):
-            empty_idx = np.where(empty_rows)[0]
+            empty_idx = np.flatnonzero(empty_rows)
             forced_cols = np.random.randint(0, d_active, size=empty_idx.size)
             mask[empty_idx, forced_cols] = True
+        idx_r, idx_c = np.nonzero(mask)
+        if idx_r.size > 0:
+            cand[idx_r, idx_c] += (
+                np.random.standard_normal(idx_r.size) * sigmas_1d[idx_r]
+            )
 
-    sigmas = np.full((n_cand, 1), sigma_step, dtype=float)
-    n_wide = max(1, n_cand // 10)
-    sigmas[:n_wide, 0] = min(0.4, 2.0 * sigma_step)
-
-    noise = np.random.standard_normal((n_cand, d_active)) * sigmas
-    cand[mask] = cand[mask] + noise[mask]
-    return np.clip(cand, 0.0, 1.0)
+    np.clip(cand, 0.0, 1.0, out=cand)
+    return cand
 
 
 def DYCORS(objf, lb, ub, dim, PopSize, iters, verbose=True):
@@ -176,8 +240,23 @@ def DYCORS(objf, lb, ub, dim, PopSize, iters, verbose=True):
     u_best[~active] = 0.0
     best_pos = np.clip(lb + u_best * span, lb, ub).copy()
 
-    hist_u = np.empty((0, dim), dtype=float)
-    hist_y = np.empty(0, dtype=float)
+    buf_cap = max_surrogate + PopSize
+    hist_u = np.empty((buf_cap, dim), dtype=float)
+    hist_y = np.empty(buf_cap, dtype=float)
+    n_hist = 0
+
+    if d_active > 0:
+        u_act_sq = np.empty(buf_cap, dtype=float)
+        phi_hist = np.zeros((buf_cap, buf_cap), dtype=float)
+    else:
+        u_act_sq = None
+        phi_hist = None
+
+    s_d = np.empty(n_cand, dtype=float)
+    merit = np.empty(n_cand, dtype=float)
+    tmp_d = np.empty(n_cand, dtype=float)
+    d_work = np.empty(n_cand, dtype=float)
+    avail_mask = np.zeros(n_cand, dtype=float)
 
     sigma_step = sigma_init
     succ_count = 0
@@ -192,7 +271,7 @@ def DYCORS(objf, lb, ub, dim, PopSize, iters, verbose=True):
     s.startTime = time.strftime("%Y-%m-%d-%H-%M-%S")
 
     for iteration in range(iters):
-        use_surrogate_step = hist_y.size >= min_init and d_active > 0
+        use_surrogate_step = n_hist >= min_init and d_active > 0
 
         if not use_surrogate_step:
             batch_u = _latin_hypercube(PopSize, dim)
@@ -207,52 +286,69 @@ def DYCORS(objf, lb, ub, dim, PopSize, iters, verbose=True):
                 p_min, min(1.0, (20.0 / float(d_active)) * ratio)
             )
 
-            u_fit_act = hist_u[:, active_idx]
+            u_fit_act = hist_u[:n_hist, active_idx]
+            y_fit = hist_y[:n_hist]
             u_best_act = u_best[active_idx]
             cand_act = _generate_candidates(
                 u_best_act, n_cand, p_perturb, sigma_step
             )
-            coeffs = _fit_cubic_rbf(u_fit_act, hist_y)
+            coeffs = _fit_cubic_rbf(
+                u_fit_act, y_fit, phi_hist[:n_hist, :n_hist]
+            )
 
             batch_act = None
             if coeffs is not None:
-                n_fit = u_fit_act.shape[0]
-                d_cand = _pairwise_distances(cand_act, u_fit_act)
-                phi_cand = d_cand ** 3
-                p_cand = np.hstack(
-                    [np.ones((n_cand, 1), dtype=float), cand_act]
-                )
-                pred = phi_cand @ coeffs[:n_fit] + p_cand @ coeffs[n_fit:]
+                cand_sq = np.einsum("ij,ij->i", cand_act, cand_act)
+                d2_cand = cand_act @ u_fit_act.T
+                d2_cand *= -2.0
+                d2_cand += cand_sq[:, None]
+                d2_cand += u_act_sq[:n_hist][None, :]
+                np.maximum(d2_cand, 0.0, out=d2_cand)
+                d_cand = np.sqrt(d2_cand)
+                min_dist = np.min(d_cand, axis=1)
+                d2_cand *= d_cand  # in-place cubic kernel phi_cand = d^3
+                pred = d2_cand @ coeffs[:n_hist]
+                pred += coeffs[n_hist]
+                pred += cand_act @ coeffs[n_hist + 1:]
 
                 if np.all(np.isfinite(pred)):
-                    min_dist = np.min(d_cand, axis=1)
                     pred_min = float(np.min(pred))
                     pred_max = float(np.max(pred))
                     s_r = (pred - pred_min) / max(pred_max - pred_min, 1e-12)
 
-                    available = np.ones(n_cand, dtype=bool)
+                    avail_mask.fill(0.0)
                     n_select = min(PopSize, n_cand)
                     selected = np.empty(n_select, dtype=int)
 
                     for k in range(n_select):
-                        avail_dist = min_dist[available]
-                        d_min = float(np.min(avail_dist))
-                        d_max = float(np.max(avail_dist))
-                        s_d = (d_max - min_dist) / max(d_max - d_min, 1e-12)
+                        np.add(min_dist, avail_mask, out=d_work)
+                        d_min = float(np.minimum.reduce(d_work))
+                        np.subtract(min_dist, avail_mask, out=d_work)
+                        d_max = float(np.maximum.reduce(d_work))
+                        d_span = d_max - d_min
+                        inv_d_span = 1.0 / (d_span if d_span > 1e-12 else 1e-12)
+                        np.subtract(d_max, min_dist, out=s_d)
+                        s_d *= inv_d_span
 
                         w_r = weight_cycle[weight_idx % n_weights]
                         weight_idx += 1
 
-                        merit = w_r * s_r + (1.0 - w_r) * s_d
-                        merit[~available] = float("inf")
-                        pick = int(np.argmin(merit))
+                        np.multiply(s_r, w_r, out=merit)
+                        np.multiply(s_d, 1.0 - w_r, out=tmp_d)
+                        merit += tmp_d
+                        merit += avail_mask
+                        pick = int(merit.argmin())
 
                         selected[k] = pick
-                        available[pick] = False
+                        avail_mask[pick] = np.inf
 
-                        diff = cand_act - cand_act[pick]
-                        dist_to_pick = np.sqrt(np.sum(diff * diff, axis=1))
-                        min_dist = np.minimum(min_dist, dist_to_pick)
+                        np.dot(cand_act, cand_act[pick], out=tmp_d)
+                        tmp_d *= -2.0
+                        tmp_d += cand_sq
+                        tmp_d += cand_sq[pick]
+                        np.maximum(tmp_d, 0.0, out=tmp_d)
+                        np.sqrt(tmp_d, out=tmp_d)
+                        np.minimum(min_dist, tmp_d, out=min_dist)
 
                     batch_act = cand_act[selected]
                     if PopSize > n_select:
@@ -278,33 +374,69 @@ def DYCORS(objf, lb, ub, dim, PopSize, iters, verbose=True):
 
         batch_x = np.clip(lb + batch_u * span, lb, ub)
         improved = False
-        new_u = []
-        new_y = []
+        n_old = n_hist
 
         for i in range(PopSize):
             fit = float(objf(batch_x[i]))
             if np.isfinite(fit):
-                new_u.append(batch_u[i])
-                new_y.append(fit)
+                if n_hist >= buf_cap:
+                    keep = _select_surrogate_indices(
+                        hist_y[:n_hist], max_surrogate
+                    )
+                    new_n = keep.size
+                    hist_u[:new_n] = hist_u[keep]
+                    hist_y[:new_n] = hist_y[keep]
+                    if d_active > 0:
+                        u_act_sq[:new_n] = u_act_sq[keep]
+                        phi_hist[:new_n, :new_n] = phi_hist[np.ix_(keep, keep)]
+                    n_hist = new_n
+                    n_old = new_n
+                hist_u[n_hist] = batch_u[i]
+                hist_y[n_hist] = fit
+                n_hist += 1
                 if fit < best_score:
                     best_score = fit
                     best_pos = batch_x[i].copy()
                     u_best = batch_u[i].copy()
                     improved = True
 
-        if new_y:
-            add_u = np.asarray(new_u, dtype=float)
-            add_y = np.asarray(new_y, dtype=float)
-            if hist_y.size == 0:
-                hist_u = add_u
-                hist_y = add_y
-            else:
-                hist_u = np.vstack([hist_u, add_u])
-                hist_y = np.concatenate([hist_y, add_y])
-            if hist_y.size > max_surrogate:
-                hist_u, hist_y = _select_surrogate_subset(
-                    hist_u, hist_y, max_surrogate
-                )
+        n_added = n_hist - n_old
+        if n_added > 0 and d_active > 0:
+            u_new_act = hist_u[n_old:n_hist, active_idx]
+            new_sq = np.einsum("ij,ij->i", u_new_act, u_new_act)
+            u_act_sq[n_old:n_hist] = new_sq
+
+            if n_old > 0:
+                u_old_act = hist_u[:n_old, active_idx]
+                cross_d2 = u_old_act @ u_new_act.T
+                cross_d2 *= -2.0
+                cross_d2 += u_act_sq[:n_old, None]
+                cross_d2 += new_sq[None, :]
+                np.maximum(cross_d2, 0.0, out=cross_d2)
+                cross_d = np.sqrt(cross_d2)
+                cross_d2 *= cross_d
+                phi_hist[:n_old, n_old:n_hist] = cross_d2
+                phi_hist[n_old:n_hist, :n_old] = cross_d2.T
+
+            self_d2 = u_new_act @ u_new_act.T
+            self_d2 *= -2.0
+            self_d2 += new_sq[:, None]
+            self_d2 += new_sq[None, :]
+            np.maximum(self_d2, 0.0, out=self_d2)
+            self_d2.ravel()[:: n_added + 1] = 0.0
+            self_d = np.sqrt(self_d2)
+            self_d2 *= self_d
+            phi_hist[n_old:n_hist, n_old:n_hist] = self_d2
+
+        if n_hist > max_surrogate:
+            keep = _select_surrogate_indices(hist_y[:n_hist], max_surrogate)
+            new_n = keep.size
+            hist_u[:new_n] = hist_u[keep]
+            hist_y[:new_n] = hist_y[keep]
+            if d_active > 0:
+                u_act_sq[:new_n] = u_act_sq[keep]
+                phi_hist[:new_n, :new_n] = phi_hist[np.ix_(keep, keep)]
+            n_hist = new_n
 
         if use_surrogate_step:
             if improved:

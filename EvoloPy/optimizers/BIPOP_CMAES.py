@@ -99,14 +99,20 @@ def _init_regime(dim, lam, sigma_init, init_mean):
     else:
         neg_weights = np.zeros(0, dtype=float)
 
+    eigen_eval_interval = max(1, int(1.0 / (c_1 + c_mu) / d / 10.0))
+    B = np.eye(dim, dtype=float)
+    D = np.ones(dim, dtype=float)
+
     return {
         "mean": np.clip(np.asarray(init_mean, dtype=float).copy(), 0.0, 1.0),
         "sigma": float(sigma_init),
         "p_sigma": np.zeros(dim, dtype=float),
         "p_c": np.zeros(dim, dtype=float),
         "C": np.eye(dim, dtype=float),
-        "B": np.eye(dim, dtype=float),
-        "D": np.ones(dim, dtype=float),
+        "B": B,
+        "D": D,
+        "BD_T": B.T.copy(),
+        "B_div_D": B.copy(),
         "lam": lam,
         "mu": mu,
         "weights": w_pos,
@@ -119,22 +125,28 @@ def _init_regime(dim, lam, sigma_init, init_mean):
         "c_1": float(c_1),
         "c_mu": float(c_mu),
         "alpha_cov": float(alpha_cov),
+        "eigen_eval_interval": eigen_eval_interval,
+        "last_eigen_gen": -eigen_eval_interval,
         "gen": 0,
         "hist_best": [],
     }
 
 
-def _decompose_covariance(C, dim, eigen_min, eigen_max, reject_negative=False):
+def _decompose_covariance(
+    C, dim, eigen_min, eigen_max, reject_negative=False, eye=None
+):
     """Symmetrize and eigendecompose C with jitter fallback.
 
-    Returns (eigvals, eigvecs) on success, or (None, None) if decomposition
-    fails (or if reject_negative is True and min eigenvalue < -1e-6).
+    Returns (eigvals, eigvecs, was_clipped) on success, or (None, None, False)
+    if decomposition fails (or if reject_negative is True and min eigenvalue
+    < -1e-6).
     """
     C_sym = 0.5 * (C + C.T)
     if not np.all(np.isfinite(C_sym)):
-        return None, None
+        return None, None, False
 
-    eye = np.eye(dim, dtype=float)
+    if eye is None:
+        eye = np.eye(dim, dtype=float)
     for jitter in (0.0, 1e-6, 1e-4):
         try:
             C_try = C_sym if jitter == 0.0 else C_sym + jitter * eye
@@ -144,16 +156,32 @@ def _decompose_covariance(C, dim, eigen_min, eigen_max, reject_negative=False):
         if not (np.all(np.isfinite(vals)) and np.all(np.isfinite(vecs))):
             continue
         if reject_negative and float(np.min(vals)) < -1e-6:
-            return None, None
-        eigvals = np.clip(vals, eigen_min, eigen_max)
-        eigvals = np.maximum(eigvals, float(np.max(eigvals)) * 1e-14)
-        return eigvals, vecs
+            return None, None, False
+        raw_min = float(np.min(vals))
+        raw_max = float(np.max(vals))
+        if (
+            raw_min < eigen_min
+            or raw_max > eigen_max
+            or raw_min < raw_max * 1e-14
+        ):
+            eigvals = np.clip(vals, eigen_min, eigen_max)
+            eigvals = np.maximum(eigvals, float(np.max(eigvals)) * 1e-14)
+            return eigvals, vecs, True
+        return vals, vecs, False
 
-    return None, None
+    return None, None, False
 
 
 def _update_regime(
-    state, U_buf, f_buf, dim, sigma_min, sigma_max, eigen_min, eigen_max
+    state,
+    U_buf,
+    f_buf,
+    dim,
+    sigma_min,
+    sigma_max,
+    eigen_min,
+    eigen_max,
+    eye_d=None,
 ):
     """Perform one Active CMA-ES update using accumulated samples."""
     d = float(dim)
@@ -161,7 +189,9 @@ def _update_regime(
 
     finite_idx = np.where(np.isfinite(f_buf))[0]
     if finite_idx.size == 0:
-        prev_best = state["hist_best"][-1] if state["hist_best"] else float("inf")
+        prev_best = (
+            state["hist_best"][-1] if state["hist_best"] else float("inf")
+        )
         state["hist_best"].append(prev_best)
         return
 
@@ -189,23 +219,23 @@ def _update_regime(
         w_pos = weights[:k_pos] / np.sum(weights[:k_pos])
         mu_eff_cur = 1.0 / float(np.sum(w_pos ** 2))
 
-    mean_old = state["mean"].copy()
-    mean_new = np.clip(
-        np.sum(w_pos[:, np.newaxis] * U_buf[sel_pos], axis=0), 0.0, 1.0
-    )
+    mean_old = state["mean"]
+    u_pos = U_buf[sel_pos]
+    mean_new = np.clip(w_pos @ u_pos, 0.0, 1.0)
     step_sigma = max(state["sigma"], sigma_min)
     y_w = (mean_new - mean_old) / step_sigma
 
     B = state["B"]
-    D = state["D"]
+    B_div_D = state["B_div_D"]
     C = state["C"]
-    invsqrt_y_w = B @ ((B.T @ y_w) / D)
+    invsqrt_y_w = B_div_D @ (B.T @ y_w)
 
+    sqrt_mu_eff = math.sqrt(mu_eff_cur)
     p_sigma = (
         (1.0 - c_sigma) * state["p_sigma"]
-        + math.sqrt(c_sigma * (2.0 - c_sigma) * mu_eff_cur) * invsqrt_y_w
+        + (math.sqrt(c_sigma * (2.0 - c_sigma)) * sqrt_mu_eff) * invsqrt_y_w
     )
-    p_sigma_norm = float(np.linalg.norm(p_sigma))
+    p_sigma_norm = math.sqrt(float(np.dot(p_sigma, p_sigma)))
     denom_h = math.sqrt(
         max(1e-16, 1.0 - (1.0 - c_sigma) ** (2 * state["gen"]))
     )
@@ -216,11 +246,11 @@ def _update_regime(
     )
     p_c = (
         (1.0 - c_c) * state["p_c"]
-        + h_sigma * math.sqrt(c_c * (2.0 - c_c) * mu_eff_cur) * y_w
+        + (h_sigma * math.sqrt(c_c * (2.0 - c_c)) * sqrt_mu_eff) * y_w
     )
     delta_h = (1.0 - h_sigma) * c_c * (2.0 - c_c)
 
-    Y_pos = (U_buf[sel_pos] - mean_old) / step_sigma
+    Y_pos = (u_pos - mean_old) / step_sigma
     rank_mu_pos = (Y_pos * w_pos[:, np.newaxis]).T @ Y_pos
     rank_1 = np.outer(p_c, p_c)
 
@@ -230,17 +260,16 @@ def _update_regime(
         + c_mu * rank_mu_pos
     )
 
-    eigvals = None
-    eigvecs = None
-
+    C_active = None
+    c_active_old = -1.0
     # Active negative covariance update (Hansen 2016 Eq. 46-47)
     if neg_weights.size > 0 and order.size > mu and c_mu > 0.0:
         n_neg = min(order.size - mu, neg_weights.size)
         sel_neg = order[mu : mu + n_neg]
         w_neg = neg_weights[:n_neg]
         Y_neg = (U_buf[sel_neg] - mean_old) / step_sigma
-        proj_neg = (Y_neg @ B) / D
-        norm_sq = np.sum(proj_neg ** 2, axis=1)
+        proj_neg = Y_neg @ B_div_D
+        norm_sq = np.einsum("ij,ij->i", proj_neg, proj_neg)
         safe_norm_sq = np.maximum(norm_sq, 1e-24)
         factors = np.where(
             (norm_sq > 1e-24) & np.isfinite(norm_sq),
@@ -251,46 +280,109 @@ def _update_regime(
         rank_mu_neg = (Y_neg * w_neg_scaled[:, np.newaxis]).T @ Y_neg
         if np.all(np.isfinite(rank_mu_neg)):
             sum_w = float(np.sum(w_pos)) + float(np.sum(w_neg))
+            c_active_old = 1.0 - c_1 - c_mu * sum_w + c_1 * delta_h
             C_active = (
-                (1.0 - c_1 - c_mu * sum_w + c_1 * delta_h) * C
+                c_active_old * C
                 + c_1 * rank_1
                 + c_mu * (rank_mu_pos + rank_mu_neg)
             )
-            eigvals, eigvecs = _decompose_covariance(
-                C_active, dim, eigen_min, eigen_max, reject_negative=True
-            )
 
-    # Fallback cleanly to positive-only CMA-ES update if active update is unsafe
-    if eigvals is None:
-        eigvals, eigvecs = _decompose_covariance(
-            C_pos, dim, eigen_min, eigen_max, reject_negative=False
-        )
-
-    exp_arg = float(
-        np.clip(
-            (c_sigma / d_sigma) * (p_sigma_norm / chi_n - 1.0),
-            -1.0,
-            1.0,
-        )
-    )
-    sigma_new = float(
-        np.clip(state["sigma"] * math.exp(exp_arg), sigma_min, sigma_max)
-    )
+    exp_arg = (c_sigma / d_sigma) * (p_sigma_norm / chi_n - 1.0)
+    if exp_arg > 1.0:
+        exp_arg = 1.0
+    elif exp_arg < -1.0:
+        exp_arg = -1.0
+    sigma_val = state["sigma"] * math.exp(exp_arg)
+    if sigma_val < sigma_min:
+        sigma_new = sigma_min
+    elif sigma_val > sigma_max:
+        sigma_new = sigma_max
+    elif math.isfinite(sigma_val):
+        sigma_new = sigma_val
+    else:
+        sigma_new = state["sigma"]
 
     state["mean"] = mean_new
     state["sigma"] = sigma_new
 
+    if eye_d is None:
+        eye_d = np.eye(dim, dtype=float)
+
+    do_eigen = (
+        state["gen"] - state["last_eigen_gen"]
+    ) >= state["eigen_eval_interval"]
+
+    if not do_eigen:
+        C_cand = (
+            C_active
+            if (C_active is not None and c_active_old >= 0.0)
+            else C_pos
+        )
+        C_next = 0.5 * (C_cand + C_cand.T)
+        if not np.all(np.isfinite(C_next)):
+            state["C"] = eye_d.copy()
+            state["B"] = eye_d.copy()
+            state["D"] = np.ones(dim, dtype=float)
+            state["BD_T"] = state["B"].T.copy()
+            state["B_div_D"] = state["B"].copy()
+            state["p_sigma"] = np.zeros(dim, dtype=float)
+            state["p_c"] = np.zeros(dim, dtype=float)
+            state["last_eigen_gen"] = state["gen"]
+        else:
+            state["C"] = C_next
+            state["p_sigma"] = p_sigma
+            state["p_c"] = p_c
+        return
+
+    eigvals = None
+    eigvecs = None
+    was_clipped = False
+    C_chosen = C_pos
+
+    if C_active is not None:
+        eigvals, eigvecs, was_clipped = _decompose_covariance(
+            C_active,
+            dim,
+            eigen_min,
+            eigen_max,
+            reject_negative=True,
+            eye=eye_d,
+        )
+        if eigvals is not None:
+            C_chosen = C_active
+
+    # Fallback cleanly to positive-only CMA-ES update if active update is unsafe
     if eigvals is None:
-        state["C"] = np.eye(dim, dtype=float)
-        state["B"] = np.eye(dim, dtype=float)
+        eigvals, eigvecs, was_clipped = _decompose_covariance(
+            C_pos,
+            dim,
+            eigen_min,
+            eigen_max,
+            reject_negative=False,
+            eye=eye_d,
+        )
+        C_chosen = C_pos
+
+    state["last_eigen_gen"] = state["gen"]
+    if eigvals is None:
+        state["C"] = eye_d.copy()
+        state["B"] = eye_d.copy()
         state["D"] = np.ones(dim, dtype=float)
+        state["BD_T"] = state["B"].T.copy()
+        state["B_div_D"] = state["B"].copy()
         state["p_sigma"] = np.zeros(dim, dtype=float)
         state["p_c"] = np.zeros(dim, dtype=float)
     else:
-        state["D"] = np.sqrt(eigvals)
+        D_new = np.sqrt(eigvals)
+        state["D"] = D_new
         state["B"] = eigvecs
-        C_raw = (eigvecs * eigvals) @ eigvecs.T
-        state["C"] = 0.5 * (C_raw + C_raw.T)
+        state["BD_T"] = (eigvecs * D_new).T
+        state["B_div_D"] = eigvecs / D_new
+        if was_clipped:
+            C_raw = (eigvecs * eigvals) @ eigvecs.T
+            state["C"] = 0.5 * (C_raw + C_raw.T)
+        else:
+            state["C"] = 0.5 * (C_chosen + C_chosen.T)
         state["p_sigma"] = p_sigma
         state["p_c"] = p_c
 
@@ -327,6 +419,11 @@ def BIPOP_CMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
     # valid even if every objective evaluation returns inf or nan.
     best_pos = np.clip(lb + init_mean * span, lb, ub).copy()
 
+    eye_d = np.eye(dim, dtype=float)
+    U_clipped = np.empty((PopSize, dim), dtype=float)
+    X = np.empty((PopSize, dim), dtype=float)
+    fitness = np.empty(PopSize, dtype=float)
+
     budget_large = 0
     budget_small = 0
     large_mult = 1
@@ -346,11 +443,14 @@ def BIPOP_CMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
 
     for iteration in range(iters):
         Z = np.random.standard_normal((PopSize, dim))
-        Y = (Z * state["D"]) @ state["B"].T
-        U_clipped = np.clip(state["mean"] + state["sigma"] * Y, 0.0, 1.0)
-        X = np.clip(lb + U_clipped * span, lb, ub)
+        Y = Z @ state["BD_T"]
+        np.multiply(Y, state["sigma"], out=U_clipped)
+        U_clipped += state["mean"]
+        np.clip(U_clipped, 0.0, 1.0, out=U_clipped)
+        np.multiply(U_clipped, span, out=X)
+        X += lb
+        np.clip(X, lb, ub, out=X)
 
-        fitness = np.empty(PopSize, dtype=float)
         for i in range(PopSize):
             fit = float(objf(X[i]))
             fitness[i] = fit
@@ -358,15 +458,31 @@ def BIPOP_CMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
                 best_score = fit
                 best_pos = X[i].copy()
 
-        u_chunks.append(U_clipped)
-        f_chunks.append(fitness)
-        buf_count += PopSize
+        if not u_chunks and PopSize >= state["lam"]:
+            U_buf = U_clipped
+            f_buf = fitness
+            used_evals = PopSize
+            do_update = True
+        else:
+            u_chunks.append(U_clipped.copy())
+            f_chunks.append(fitness.copy())
+            buf_count += PopSize
+            if buf_count >= state["lam"]:
+                if len(u_chunks) == 1:
+                    U_buf = u_chunks[0]
+                    f_buf = f_chunks[0]
+                else:
+                    U_buf = np.vstack(u_chunks)
+                    f_buf = np.concatenate(f_chunks)
+                used_evals = int(f_buf.size)
+                u_chunks = []
+                f_chunks = []
+                buf_count = 0
+                do_update = True
+            else:
+                do_update = False
 
-        if buf_count >= state["lam"]:
-            U_buf = np.vstack(u_chunks)
-            f_buf = np.concatenate(f_chunks)
-            used_evals = int(f_buf.size)
-
+        if do_update:
             _update_regime(
                 state,
                 U_buf,
@@ -376,16 +492,13 @@ def BIPOP_CMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
                 sigma_max,
                 eigen_min,
                 eigen_max,
+                eye_d,
             )
 
             if regime == "large":
                 budget_large += used_evals
             elif regime == "small":
                 budget_small += used_evals
-
-            u_chunks = []
-            f_chunks = []
-            buf_count = 0
 
             cond_num = float(np.max(state["D"])) / max(
                 float(np.min(state["D"])), 1e-15

@@ -32,49 +32,76 @@ def _safe_fitness(value):
     return value if math.isfinite(value) else float("inf")
 
 
-def _potentially_optimal(diameters, f_vals, max_hws, f_min, eps, min_hw):
-    """Select potentially optimal hyperrectangles via 2D lower convex hull."""
-    best_by_diameter = {}
-    for idx in range(len(diameters)):
-        if max_hws[idx] <= min_hw:
-            continue
-        d_val = diameters[idx]
-        key = round(d_val, 12)
-        f_safe = _safe_fitness(f_vals[idx])
-        prev = best_by_diameter.get(key)
-        if prev is None or f_safe < prev[1]:
-            best_by_diameter[key] = (d_val, f_safe, idx)
+def _grow_buffers(
+    centers_buf, hw_buf, f_buf, diam_sq_buf, diam_buf, max_hw_buf, n_rect, needed
+):
+    cap = f_buf.shape[0]
+    if needed <= cap:
+        return centers_buf, hw_buf, f_buf, diam_sq_buf, diam_buf, max_hw_buf
+    new_cap = cap
+    while new_cap < needed:
+        new_cap *= 2
+    dim = centers_buf.shape[1]
+    new_centers = np.empty((new_cap, dim), dtype=float)
+    new_centers[:n_rect] = centers_buf[:n_rect]
+    new_hw = np.empty((new_cap, dim), dtype=float)
+    new_hw[:n_rect] = hw_buf[:n_rect]
+    new_f = np.empty(new_cap, dtype=float)
+    new_f[:n_rect] = f_buf[:n_rect]
+    new_diam_sq = np.empty(new_cap, dtype=float)
+    new_diam_sq[:n_rect] = diam_sq_buf[:n_rect]
+    new_diam = np.empty(new_cap, dtype=float)
+    new_diam[:n_rect] = diam_buf[:n_rect]
+    new_max_hw = np.empty(new_cap, dtype=float)
+    new_max_hw[:n_rect] = max_hw_buf[:n_rect]
+    return new_centers, new_hw, new_f, new_diam_sq, new_diam, new_max_hw
 
-    if not best_by_diameter:
+
+def _potentially_optimal(diam_buf, f_buf, max_hw_buf, n_rect, f_min, eps, min_hw):
+    """Select potentially optimal hyperrectangles via 2D lower convex hull."""
+    valid_idx = np.flatnonzero(max_hw_buf[:n_rect] > min_hw)
+    if valid_idx.size == 0:
         return []
 
-    sorted_keys = sorted(best_by_diameter.keys())
-    finite_pts = []
-    for key in sorted_keys:
-        pt = best_by_diameter[key]
-        if math.isfinite(pt[1]):
-            finite_pts.append(pt)
+    diam_v = diam_buf[valid_idx]
+    f_v = f_buf[valid_idx]
+    keys = np.rint(diam_v * 1e12).astype(np.int64)
+    order = np.lexsort((valid_idx, f_v, keys))
+    s_keys = keys[order]
+    is_first = np.empty(s_keys.size, dtype=bool)
+    is_first[0] = True
+    if s_keys.size > 1:
+        is_first[1:] = s_keys[1:] != s_keys[:-1]
+    rep_pos = order[is_first]
+    rep_idx = valid_idx[rep_pos]
+    rep_d = diam_v[rep_pos]
+    rep_f = f_v[rep_pos]
 
+    fin_mask = np.isfinite(rep_f)
     # If no rectangle has a finite objective value yet, keep dividing the
     # largest-diameter group so the partition continues cleanly.
-    if not finite_pts:
-        return [best_by_diameter[sorted_keys[-1]][2]]
+    if not np.any(fin_mask):
+        return [int(rep_idx[-1])]
+
+    fin_d = rep_d[fin_mask].tolist()
+    fin_f = rep_f[fin_mask].tolist()
+    fin_i = rep_idx[fin_mask].tolist()
 
     # Monotone chain for the 2D lower convex hull on (diameter, f_val).
     hull = []
-    for pt in finite_pts:
+    for d_val, f_val, idx_val in zip(fin_d, fin_f, fin_i):
         while len(hull) >= 2:
             p1 = hull[-2]
             p2 = hull[-1]
             cross = (
-                (p2[0] - p1[0]) * (pt[1] - p2[1])
-                - (p2[1] - p1[1]) * (pt[0] - p2[0])
+                (p2[0] - p1[0]) * (f_val - p2[1])
+                - (p2[1] - p1[1]) * (d_val - p2[0])
             )
             if cross <= 0.0:
                 hull.pop()
             else:
                 break
-        hull.append(pt)
+        hull.append((d_val, f_val, idx_val))
 
     m = len(hull)
     has_finite_min = math.isfinite(f_min)
@@ -114,64 +141,118 @@ def _potentially_optimal(diameters, f_vals, max_hws, f_min, eps, min_hw):
     return selected
 
 
-def _enqueue_trisection(eval_queue, rect_idx, centers, half_widths, active_dims, max_hws, min_hw):
-    hw = half_widths[rect_idx]
-    active_hw = hw[active_dims]
-    max_hw = float(np.max(active_hw))
-    max_hws[rect_idx] = max_hw
+def _enqueue_trisection(
+    eval_queue, rect_idx, centers_buf, hw_buf, active_dims, max_hw_buf, min_hw,
+    lb, ub, span
+):
+    hw = hw_buf[rect_idx]
+    max_hw = float(max_hw_buf[rect_idx])
     if max_hw <= min_hw:
         return
 
     tol = 1e-12 * max(1.0, max_hw)
-    long_dims = [int(d) for d in active_dims if hw[d] >= max_hw - tol]
+    long_dims = active_dims[hw[active_dims] >= max_hw - tol].tolist()
     if not long_dims:
         return
 
     delta = (2.0 / 3.0) * max_hw
-    center = centers[rect_idx]
-    task = {
-        "rect_idx": rect_idx,
-        "long_dims": long_dims,
-        "f_probes": {},
-        "u_probes": {},
-        "remaining": 2 * len(long_dims),
-    }
+    center = centers_buf[rect_idx]
+    x_base = np.clip(lb + center * span, lb, ub)
+    f_probes = {}
+    probe_vals = {}
+    task = [rect_idx, long_dims, f_probes, probe_vals, 2 * len(long_dims), x_base]
     for d in long_dims:
-        u_plus = center.copy()
-        u_plus[d] = min(1.0, u_plus[d] + delta)
-        u_minus = center.copy()
-        u_minus[d] = max(0.0, u_minus[d] - delta)
-        task["f_probes"][d] = [float("inf"), float("inf")]
-        task["u_probes"][d] = [u_plus, u_minus]
-        eval_queue.append((task, d, 0, u_plus))
-        eval_queue.append((task, d, 1, u_minus))
+        c_d = float(center[d])
+        p_plus = c_d + delta
+        if p_plus > 1.0:
+            p_plus = 1.0
+        p_minus = c_d - delta
+        if p_minus < 0.0:
+            p_minus = 0.0
+        f_probes[d] = [float("inf"), float("inf")]
+        probe_vals[d] = (p_plus, p_minus)
+        eval_queue.append((task, d, 0, p_plus))
+        eval_queue.append((task, d, 1, p_minus))
 
 
-def _finalize_trisection(task, centers, half_widths, f_vals, diameters, max_hws, active_dims):
-    rect_idx = task["rect_idx"]
-    long_dims = task["long_dims"]
-    f_probes = task["f_probes"]
-    u_probes = task["u_probes"]
-
+def _finalize_trisection(
+    task,
+    centers_buf,
+    hw_buf,
+    f_buf,
+    diam_sq_buf,
+    diam_buf,
+    max_hw_buf,
+    n_rect,
+):
+    rect_idx, long_dims, f_probes, probe_vals, _, _ = task
     ordered_dims = sorted(
         long_dims,
         key=lambda d: (min(f_probes[d][0], f_probes[d][1]), d),
     )
 
-    parent_hw = half_widths[rect_idx]
-    for d in ordered_dims:
-        parent_hw[d] /= 3.0
-        child_diam = float(np.linalg.norm(parent_hw[active_dims]))
-        child_max_hw = float(np.max(parent_hw[active_dims]))
-        for side in (0, 1):
-            centers.append(u_probes[d][side])
-            half_widths.append(parent_hw.copy())
-            f_vals.append(f_probes[d][side])
-            diameters.append(child_diam)
-            max_hws.append(child_max_hw)
+    n_new = 2 * len(ordered_dims)
+    (
+        centers_buf,
+        hw_buf,
+        f_buf,
+        diam_sq_buf,
+        diam_buf,
+        max_hw_buf,
+    ) = _grow_buffers(
+        centers_buf,
+        hw_buf,
+        f_buf,
+        diam_sq_buf,
+        diam_buf,
+        max_hw_buf,
+        n_rect,
+        n_rect + n_new,
+    )
 
-    diameters[rect_idx] = float(np.linalg.norm(parent_hw[active_dims]))
-    max_hws[rect_idx] = float(np.max(parent_hw[active_dims]))
+    parent_center = centers_buf[rect_idx]
+    parent_hw = hw_buf[rect_idx]
+    diam_sq = float(diam_sq_buf[rect_idx])
+    parent_max_hw = float(max_hw_buf[rect_idx])
+    last_step = len(ordered_dims) - 1
+    child_diam = float(diam_buf[rect_idx])
+    child_max_hw = parent_max_hw
+
+    for step_idx, d in enumerate(ordered_dims):
+        h = float(parent_hw[d])
+        parent_hw[d] = h / 3.0
+        diam_sq -= (8.0 / 9.0) * (h * h)
+        if diam_sq < 0.0:
+            diam_sq = 0.0
+        child_diam = math.sqrt(diam_sq)
+        child_max_hw = (
+            parent_max_hw / 3.0 if step_idx == last_step else parent_max_hw
+        )
+        fp0, fp1 = f_probes[d]
+        pv0, pv1 = probe_vals[d]
+
+        centers_buf[n_rect] = parent_center
+        centers_buf[n_rect, d] = pv0
+        hw_buf[n_rect] = parent_hw
+        f_buf[n_rect] = fp0
+        diam_sq_buf[n_rect] = diam_sq
+        diam_buf[n_rect] = child_diam
+        max_hw_buf[n_rect] = child_max_hw
+        n_rect += 1
+
+        centers_buf[n_rect] = parent_center
+        centers_buf[n_rect, d] = pv1
+        hw_buf[n_rect] = parent_hw
+        f_buf[n_rect] = fp1
+        diam_sq_buf[n_rect] = diam_sq
+        diam_buf[n_rect] = child_diam
+        max_hw_buf[n_rect] = child_max_hw
+        n_rect += 1
+
+    diam_sq_buf[rect_idx] = diam_sq
+    diam_buf[rect_idx] = child_diam
+    max_hw_buf[rect_idx] = child_max_hw
+    return centers_buf, hw_buf, f_buf, diam_sq_buf, diam_buf, max_hw_buf, n_rect
 
 
 def DIRECT(objf, lb, ub, dim, PopSize, iters, verbose=True):
@@ -187,25 +268,36 @@ def DIRECT(objf, lb, ub, dim, PopSize, iters, verbose=True):
     eps = 1e-4
     min_hw = 1e-12
 
+    dim_int = int(dim)
+    pop_int = int(PopSize)
+    iters_int = int(iters)
+
     s = solution()
-    convergence = np.zeros(iters, dtype=float)
+    convergence = np.zeros(iters_int, dtype=float)
     best_score = float("inf")
 
     span = ub - lb
-    active_dims = np.where(span > 0.0)[0]
+    active_dims = np.flatnonzero(span > 0.0)
 
-    root_center = np.full(dim, 0.5, dtype=float)
+    root_center = np.full(dim_int, 0.5, dtype=float)
     # Start from a clipped, in-bounds candidate. This keeps bestIndividual
     # valid even if every objective evaluation returns inf or nan.
     best_pos = np.clip(lb + root_center * span, lb, ub).copy()
 
-    centers = []
-    half_widths = []
-    f_vals = []
-    diameters = []
-    max_hws = []
+    cap = max(256, pop_int * 8)
+    centers_buf = np.empty((cap, dim_int), dtype=float)
+    hw_buf = np.empty((cap, dim_int), dtype=float)
+    f_buf = np.empty(cap, dtype=float)
+    diam_sq_buf = np.empty(cap, dtype=float)
+    diam_buf = np.empty(cap, dtype=float)
+    max_hw_buf = np.empty(cap, dtype=float)
+    n_rect = 0
+
+    x_buf = np.empty(dim_int, dtype=float)
     eval_queue = deque()
     root_evaluated = False
+    inf = float("inf")
+    isfinite = math.isfinite
 
     if verbose:
         print('DIRECT is optimizing  "' + objf.__name__ + '"')
@@ -215,9 +307,9 @@ def DIRECT(objf, lb, ub, dim, PopSize, iters, verbose=True):
 
     if active_dims.size == 0:
         fixed_point = lb.copy()
-        for iteration in range(iters):
+        for iteration in range(iters_int):
             fit = float(objf(fixed_point))
-            if math.isfinite(fit) and fit < best_score:
+            if isfinite(fit) and fit < best_score:
                 best_score = fit
                 best_pos = fixed_point.copy()
 
@@ -232,62 +324,96 @@ def DIRECT(objf, lb, ub, dim, PopSize, iters, verbose=True):
                     ]
                 )
     else:
-        for iteration in range(iters):
-            for _ in range(PopSize):
+        for iteration in range(iters_int):
+            for _ in range(pop_int):
                 if not root_evaluated:
-                    root_hw = np.zeros(dim, dtype=float)
-                    root_hw[active_dims] = 0.5
-                    x_root = np.clip(lb + root_center * span, lb, ub)
-                    fit = float(objf(x_root))
-                    f_safe = _safe_fitness(fit)
-                    if math.isfinite(fit) and fit < best_score:
-                        best_score = fit
-                        best_pos = x_root.copy()
+                    hw_buf[0].fill(0.0)
+                    hw_buf[0, active_dims] = 0.5
+                    centers_buf[0] = root_center
+                    np.multiply(root_center, span, out=x_buf)
+                    np.add(x_buf, lb, out=x_buf)
+                    np.clip(x_buf, lb, ub, out=x_buf)
+                    fit = float(objf(x_buf))
+                    if isfinite(fit):
+                        f_safe = fit
+                        if fit < best_score:
+                            best_score = fit
+                            np.copyto(best_pos, x_buf)
+                    else:
+                        f_safe = inf
 
-                    centers.append(root_center.copy())
-                    half_widths.append(root_hw)
-                    f_vals.append(f_safe)
-                    diameters.append(float(np.linalg.norm(root_hw[active_dims])))
-                    max_hws.append(float(np.max(root_hw[active_dims])))
+                    root_diam_sq = 0.25 * float(active_dims.size)
+                    f_buf[0] = f_safe
+                    diam_sq_buf[0] = root_diam_sq
+                    diam_buf[0] = math.sqrt(root_diam_sq)
+                    max_hw_buf[0] = 0.5
+                    n_rect = 1
                     root_evaluated = True
                     continue
 
                 if not eval_queue:
                     pot_opt = _potentially_optimal(
-                        diameters, f_vals, max_hws, best_score, eps, min_hw
+                        diam_buf,
+                        f_buf,
+                        max_hw_buf,
+                        n_rect,
+                        best_score,
+                        eps,
+                        min_hw,
                     )
                     for rect_idx in pot_opt:
                         _enqueue_trisection(
                             eval_queue,
                             rect_idx,
-                            centers,
-                            half_widths,
+                            centers_buf,
+                            hw_buf,
                             active_dims,
-                            max_hws,
+                            max_hw_buf,
                             min_hw,
+                            lb,
+                            ub,
+                            span,
                         )
                     if not eval_queue:
                         break
 
-                task, d, side, u_pt = eval_queue.popleft()
-                x_pt = np.clip(lb + u_pt * span, lb, ub)
-                fit = float(objf(x_pt))
-                f_safe = _safe_fitness(fit)
-                if math.isfinite(fit) and fit < best_score:
-                    best_score = fit
-                    best_pos = x_pt.copy()
+                task, d, side, probe_val = eval_queue.popleft()
+                np.copyto(x_buf, task[5])
+                xd = lb[d] + probe_val * span[d]
+                if xd < lb[d]:
+                    xd = lb[d]
+                elif xd > ub[d]:
+                    xd = ub[d]
+                x_buf[d] = xd
+                fit = float(objf(x_buf))
+                if isfinite(fit):
+                    f_safe = fit
+                    if fit < best_score:
+                        best_score = fit
+                        np.copyto(best_pos, x_buf)
+                else:
+                    f_safe = inf
 
-                task["f_probes"][d][side] = f_safe
-                task["remaining"] -= 1
-                if task["remaining"] == 0:
-                    _finalize_trisection(
+                task[2][d][side] = f_safe
+                task[4] -= 1
+                if task[4] == 0:
+                    (
+                        centers_buf,
+                        hw_buf,
+                        f_buf,
+                        diam_sq_buf,
+                        diam_buf,
+                        max_hw_buf,
+                        n_rect,
+                    ) = _finalize_trisection(
                         task,
-                        centers,
-                        half_widths,
-                        f_vals,
-                        diameters,
-                        max_hws,
-                        active_dims,
+                        centers_buf,
+                        hw_buf,
+                        f_buf,
+                        diam_sq_buf,
+                        diam_buf,
+                        max_hw_buf,
+                        n_rect,
                     )
 
             convergence[iteration] = best_score
@@ -312,7 +438,7 @@ def DIRECT(objf, lb, ub, dim, PopSize, iters, verbose=True):
     s.best = s.best_score
     s.lb = lb.copy()
     s.ub = ub.copy()
-    s.dim = int(dim)
-    s.popnum = int(PopSize)
-    s.maxiers = int(iters)
+    s.dim = dim_int
+    s.popnum = pop_int
+    s.maxiers = iters_int
     return s

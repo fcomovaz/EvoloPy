@@ -1,141 +1,148 @@
 # -*- coding: utf-8 -*-
-"""
-Created on Sun May 29 00:49:35 2016
+"""Firefly Algorithm (FFA).
 
-@author: hossam
+Reference:
+    Xin-She Yang, "Nature-Inspired Metaheuristic Algorithms",
+    Second Edition, Luniver Press, 2010.
+    Xin-She Yang, "Firefly Algorithm for constrained optimization",
+    Cambridge University, 2009.
 """
 
-#% ======================================================== %
-#% Files of the Matlab programs included in the book:       %
-#% Xin-She Yang, Nature-Inspired Metaheuristic Algorithms,  %
-#% Second Edition, Luniver Press, (2010).   www.luniver.com %
-#% ======================================================== %
-#
-#% -------------------------------------------------------- %
-#% Firefly Algorithm for constrained optimization using     %
-#% for the design of a spring (benchmark)                   %
-#% by Xin-She Yang (Cambridge University) Copyright @2009   %
-#% -------------------------------------------------------- %
+import time
 
 import numpy as np
-import math
-import time
+
 from EvoloPy.solution import solution
 
 
+def _as_bounds(bound, dim, name):
+    if np.isscalar(bound):
+        values = np.full(dim, float(bound), dtype=float)
+    else:
+        values = np.asarray(bound, dtype=float).reshape(-1)
+        if values.size == 1:
+            values = np.full(dim, float(values.item()), dtype=float)
+    if values.size != dim:
+        raise ValueError(
+            "{} must be a scalar or a sequence of length dim".format(name)
+        )
+    return values
+
+
 def alpha_new(alpha, NGen):
-    #% alpha_n=alpha_0(1-delta)^NGen=10^(-4);
-    #% alpha_0=0.9
-    delta = 1 - (10 ** (-4) / 0.9) ** (1 / NGen)
-    alpha = (1 - delta) * alpha
-    return alpha
+    """Decay the randomization parameter alpha over NGen generations."""
+    delta = 1.0 - (1e-4 / 0.9) ** (1.0 / NGen)
+    return (1.0 - delta) * alpha
 
 
-def FFA(objf, lb, ub, dim, n, MaxGeneration):
+def FFA(objf, lb, ub, dim, PopSize, iters, verbose=True):
+    dim = int(dim)
+    n = int(PopSize)
+    MaxGeneration = int(iters)
+    if dim < 1 or n < 1 or MaxGeneration < 1:
+        raise ValueError("dim, PopSize, and iters must be positive")
 
-    # General parameters
-
-    # n=50 #number of fireflies
-    # dim=30 #dim
-    # lb=-50
-    # ub=50
-    # MaxGeneration=500
+    lb = _as_bounds(lb, dim, "lb")
+    ub = _as_bounds(ub, dim, "ub")
+    if np.any(lb > ub):
+        raise ValueError("lb must be less than or equal to ub")
 
     # FFA parameters
     alpha = 0.5  # Randomness 0--1 (highly random)
-    betamin = 0.20  # minimum value of beta
-    gamma = 1  # Absorption coefficient
-    if not isinstance(lb, list):
-        lb = [lb] * dim
-    if not isinstance(ub, list):
-        ub = [ub] * dim
+    betamin = 0.20  # Minimum attractiveness
+    gamma = 1.0  # Absorption coefficient
 
-    zn = np.ones(n)
-    zn.fill(float("inf"))
+    delta = 1.0 - (1e-4 / 0.9) ** (1.0 / MaxGeneration)
+    one_minus_delta = 1.0 - delta
+    span = ub - lb
+    scale = np.abs(span)
 
-    # ns(i,:)=Lb+(Ub-Lb).*rand(1,d);
-    ns = np.zeros((n, dim))
-    for i in range(dim):
-        ns[:, i] = np.random.uniform(0, 1, n) * (ub[i] - lb[i]) + lb[i]
-    Lightn = np.ones(n)
-    Lightn.fill(float("inf"))
+    ns = np.random.uniform(0.0, 1.0, (n, dim)) * span + lb
+    np.clip(ns, lb, ub, out=ns)
 
-    # [ns,Lightn]=init_ffa(n,d,Lb,Ub,u0)
+    zn = np.full(n, float("inf"), dtype=float)
+    best_pos = ns[0].copy()
+    best_score = float("inf")
 
-    convergence = np.zeros(MaxGeneration)
+    convergence = np.zeros(MaxGeneration, dtype=float)
     s = solution()
 
-    print('FFA is optimizing  "' + objf.__name__ + '"')
+    if verbose:
+        print('FFA is optimizing  "' + objf.__name__ + '"')
 
-    timerStart = time.time()
+    timer_start = time.time()
     s.startTime = time.strftime("%Y-%m-%d-%H-%M-%S")
 
-    # Main loop
-    for k in range(0, MaxGeneration):  # start iterations
+    for k in range(MaxGeneration):
+        alpha *= one_minus_delta
 
-        #% This line of reducing alpha is optional
-        alpha = alpha_new(alpha, MaxGeneration)
+        np.clip(ns, lb, ub, out=ns)
+        for i in range(n):
+            zn[i] = float(objf(ns[i]))
 
-        #% Evaluate new solutions (for all n fireflies)
-        for i in range(0, n):
-            zn[i] = objf(ns[i, :])
-            Lightn[i] = zn[i]
+        # Rank fireflies by light intensity (treat NaN as +inf).
+        sort_key = np.where(np.isnan(zn), np.inf, zn)
+        index = np.argsort(sort_key)
+        lightn = sort_key[index]
+        ns = ns[index]
 
-        # Ranking fireflies by their light intensity/objectives
+        if lightn[0] < best_score:
+            best_score = float(lightn[0])
+            best_pos = ns[0].copy()
 
-        Lightn = np.sort(zn)
-        Index = np.argsort(zn)
-        ns = ns[Index, :]
+        # Vectorized pairwise squared distances via Gram matrix.
+        sq = np.einsum("ij,ij->i", ns, ns)
+        r2 = np.maximum(0.0, sq[:, None] + sq[None, :] - 2.0 * (ns @ ns.T))
+        mask = lightn[:, None] > lightn[None, :]
+        beta = np.where(
+            mask, (1.0 - betamin) * np.exp(-gamma * r2) + betamin, 0.0
+        )
 
-        # Find the current best
-        nso = ns
-        Lighto = Lightn
-        nbest = ns[0, :]
-        Lightbest = Lightn[0]
+        # Exact closed-form convex weights matching sequential updates:
+        # x <- (1 - b_j) * x + b_j * y_j + tmpf_j
+        one_minus_b = 1.0 - beta
+        suffix_prod = np.ones_like(beta)
+        if n > 1:
+            suffix_prod[:, :-1] = np.cumprod(one_minus_b[:, :0:-1], axis=1)[
+                :, ::-1
+            ]
+        w_self = one_minus_b[:, 0] * suffix_prod[:, 0]
+        weights = beta * suffix_prod
+        noise_mag = np.sqrt(
+            np.sum(np.where(mask, suffix_prod * suffix_prod, 0.0), axis=1)
+        )
+        noise = (
+            (alpha * noise_mag)[:, None]
+            * (np.random.random((n, dim)) - 0.5)
+            * scale
+        )
+        ns = w_self[:, None] * ns + (weights @ ns) + noise
 
-        #% For output only
-        fbest = Lightbest
+        convergence[k] = best_score
 
-        #% Move all fireflies to the better locations
-        #    [ns]=ffa_move(n,d,ns,Lightn,nso,Lighto,nbest,...
-        #          Lightbest,alpha,betamin,gamma,Lb,Ub);
-        scale = []
-        for b in range(dim):
-            scale.append(abs(ub[b] - lb[b]))
-        scale = np.array(scale)
-        for i in range(0, n):
-            # The attractiveness parameter beta=exp(-gamma*r)
-            for j in range(0, n):
-                r = np.sqrt(np.sum((ns[i, :] - ns[j, :]) ** 2))
-                # r=1
-                # Update moves
-                if Lightn[i] > Lighto[j]:  # Brighter and more attractive
-                    beta0 = 1
-                    beta = (beta0 - betamin) * math.exp(-gamma * r ** 2) + betamin
-                    tmpf = alpha * (np.random.rand(dim) - 0.5) * scale
-                    ns[i, :] = ns[i, :] * (1 - beta) + nso[j, :] * beta + tmpf
-
-        # ns=np.clip(ns, lb, ub)
-
-        convergence[k] = fbest
-
-
-        IterationNumber = k
-        BestQuality = fbest
-
-        if k % 1 == 0:
+        if verbose:
             print(
-                ["At iteration " + str(k) + " the best fitness is " + str(BestQuality)]
+                [
+                    "At iteration "
+                    + str(k)
+                    + " the best fitness is "
+                    + str(best_score)
+                ]
             )
-    #
-    ####################### End main loop
-    timerEnd = time.time()
+
+    timer_end = time.time()
     s.endTime = time.strftime("%Y-%m-%d-%H-%M-%S")
-    s.executionTime = timerEnd - timerStart
+    s.executionTime = timer_end - timer_start
     s.convergence = convergence
     s.optimizer = "FFA"
-    s.bestIndividual = nbest
-    s.best_score = BestQuality
     s.objfname = objf.__name__
+    s.bestIndividual = best_pos.copy()
+    s.best_score = float(best_score)
+    s.best = s.best_score
+    s.lb = lb.copy()
+    s.ub = ub.copy()
+    s.dim = dim
+    s.popnum = n
+    s.maxiers = MaxGeneration
 
     return s

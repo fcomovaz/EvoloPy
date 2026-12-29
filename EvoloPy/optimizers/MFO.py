@@ -1,162 +1,130 @@
 # -*- coding: utf-8 -*-
-"""
-Created on Mon May 16 10:42:18 2016
+"""Moth-Flame Optimization (MFO).
 
-@author: hossam
+Reference:
+    S. Mirjalili, "Moth-flame optimization algorithm: A novel nature-inspired
+    heuristic paradigm", Knowledge-Based Systems, vol. 89, pp. 228-249, 2015.
 """
 
-import random
-import numpy
 import math
-from EvoloPy.solution import solution
 import time
 
+import numpy as np
 
-def MFO(objf, lb, ub, dim, N, Max_iteration):
+from EvoloPy.solution import solution
 
-    # Max_iteration=1000
-    # lb=-100
-    # ub=100
-    # dim=30
-    #N = 50  # Number of search agents
-    if not isinstance(lb, list):
-        lb = [lb] * dim
-    if not isinstance(ub, list):
-        ub = [ub] * dim
 
-    # Initialize the positions of moths
-    Moth_pos = numpy.zeros((N, dim))
-    for i in range(dim):
-        Moth_pos[:, i] = numpy.random.uniform(0, 1, N) * (ub[i] - lb[i]) + lb[i]
-    Moth_fitness = numpy.full(N, float("inf"))
-    # Moth_fitness=numpy.fell(float("inf"))
+def _as_bounds(bound, dim, name):
+    if np.isscalar(bound):
+        values = np.full(dim, float(bound), dtype=float)
+    else:
+        values = np.asarray(bound, dtype=float).reshape(-1)
+        if values.size == 1:
+            values = np.full(dim, float(values.item()), dtype=float)
+    if values.size != dim:
+        raise ValueError(
+            "{} must be a scalar or a sequence of length dim".format(name)
+        )
+    return values
 
-    Convergence_curve = numpy.zeros(Max_iteration)
 
-    sorted_population = numpy.copy(Moth_pos)
-    fitness_sorted = numpy.zeros(N)
-    #####################
-    best_flames = numpy.copy(Moth_pos)
-    best_flame_fitness = numpy.zeros(N)
-    ####################
-    double_population = numpy.zeros((2 * N, dim))
-    double_fitness = numpy.zeros(2 * N)
+def MFO(objf, lb, ub, dim, PopSize, iters, verbose=True):
+    dim = int(dim)
+    N = int(PopSize)
+    Max_iteration = int(iters)
+    if dim < 1 or N < 1 or Max_iteration < 1:
+        raise ValueError("dim, PopSize, and iters must be positive")
 
-    double_sorted_population = numpy.zeros((2 * N, dim))
-    double_fitness_sorted = numpy.zeros(2 * N)
-    #########################
-    previous_population = numpy.zeros((N, dim))
-    previous_fitness = numpy.zeros(N)
+    lb = _as_bounds(lb, dim, "lb")
+    ub = _as_bounds(ub, dim, "ub")
+    if np.any(lb > ub):
+        raise ValueError("lb must be less than or equal to ub")
+
+    Moth_pos = np.random.uniform(0.0, 1.0, (N, dim)) * (ub - lb) + lb
+    np.clip(Moth_pos, lb, ub, out=Moth_pos)
+    Moth_fitness = np.full(N, float("inf"), dtype=float)
+
+    Convergence_curve = np.zeros(Max_iteration, dtype=float)
+    Best_flame_pos = Moth_pos[0].copy()
+    Best_flame_score = float("inf")
+    best_flames = None
+    best_flame_fitness = None
+    two_pi = 2.0 * math.pi
+    b = 1.0
 
     s = solution()
 
-    print('MFO is optimizing  "' + objf.__name__ + '"')
+    if verbose:
+        print('MFO is optimizing  "' + objf.__name__ + '"')
 
-    timerStart = time.time()
+    timer_start = time.time()
     s.startTime = time.strftime("%Y-%m-%d-%H-%M-%S")
 
-    Iteration = 1
+    if Max_iteration == 1:
+        for i in range(N):
+            fitness = float(objf(Moth_pos[i]))
+            Moth_fitness[i] = fitness
+            if fitness < Best_flame_score:
+                Best_flame_score = fitness
+                Best_flame_pos = Moth_pos[i].copy()
+        Convergence_curve[0] = Best_flame_score
 
-    # Main loop
-    while Iteration < Max_iteration:
-
+    for Iteration in range(1, Max_iteration):
         # Number of flames Eq. (3.14) in the paper
         Flame_no = round(N - Iteration * ((N - 1) / Max_iteration))
+        flame_idx = min(max(int(Flame_no), 0), N - 1)
 
-        for i in range(0, N):
+        np.clip(Moth_pos, lb, ub, out=Moth_pos)
 
-            # Check if moths go out of the search spaceand bring it back
-            for j in range(dim):
-                Moth_pos[i, j] = numpy.clip(Moth_pos[i, j], lb[j], ub[j])
+        for i in range(N):
+            Moth_fitness[i] = float(objf(Moth_pos[i]))
 
-            # evaluate moths
-            Moth_fitness[i] = objf(Moth_pos[i, :])
+        sort_key = np.where(np.isnan(Moth_fitness), np.inf, Moth_fitness)
+        if Iteration == 1:
+            order = np.argsort(sort_key)
+            fitness_sorted = sort_key[order]
+            sorted_population = Moth_pos[order].copy()
+        else:
+            # Original MFO aliased previous_population = Moth_pos and mutated
+            # Moth_pos in-place, so iteration >= 2 merges current Moth_pos
+            # with best_flames.
+            double_population = np.concatenate(
+                (Moth_pos, best_flames), axis=0
+            )
+            double_fitness = np.concatenate(
+                (sort_key, best_flame_fitness), axis=0
+            )
+            order = np.argsort(double_fitness)[:N]
+            fitness_sorted = double_fitness[order]
+            sorted_population = double_population[order]
+
+        best_flames = sorted_population
+        best_flame_fitness = fitness_sorted
+
+        if fitness_sorted[0] < Best_flame_score:
+            Best_flame_score = float(fitness_sorted[0])
+            Best_flame_pos = sorted_population[0].copy()
+
+        # a linearly decreases from -1 to -2 to calculate t in Eq. (3.12)
+        a = -1.0 + Iteration * (-1.0 / Max_iteration)
+        t = (a - 1.0) * np.random.random((N, dim)) + 1.0
+
+        targets = np.empty_like(sorted_population)
+        targets[: flame_idx + 1] = sorted_population[: flame_idx + 1]
+        if flame_idx + 1 < N:
+            targets[flame_idx + 1 :] = sorted_population[flame_idx]
+
+        # Eqs. (3.12)-(3.13)
+        distance_to_flame = np.abs(sorted_population - Moth_pos)
+        Moth_pos = (
+            distance_to_flame * np.exp(b * t) * np.cos(t * two_pi) + targets
+        )
 
         if Iteration == 1:
-            # Sort the first population of moths
-            fitness_sorted = numpy.sort(Moth_fitness)
-            I = numpy.argsort(Moth_fitness)
-
-            sorted_population = Moth_pos[I, :]
-
-            # Update the flames
-            best_flames = sorted_population
-            best_flame_fitness = fitness_sorted
-        else:
-            #
-            #        # Sort the moths
-            double_population = numpy.concatenate(
-                (previous_population, best_flames), axis=0
-            )
-            double_fitness = numpy.concatenate(
-                (previous_fitness, best_flame_fitness), axis=0
-            )
-            #
-            double_fitness_sorted = numpy.sort(double_fitness)
-            I2 = numpy.argsort(double_fitness)
-            #
-            #
-            for newindex in range(0, 2 * N):
-                double_sorted_population[newindex, :] = numpy.array(
-                    double_population[I2[newindex], :]
-                )
-
-            fitness_sorted = double_fitness_sorted[0:N]
-            sorted_population = double_sorted_population[0:N, :]
-            #
-            #        # Update the flames
-            best_flames = sorted_population
-            best_flame_fitness = fitness_sorted
-
-        #
-        #   # Update the position best flame obtained so far
-        Best_flame_score = fitness_sorted[0]
-        Best_flame_pos = sorted_population[0, :]
-        #
-        previous_population = Moth_pos
-        previous_fitness = Moth_fitness
-        #
-        # a linearly dicreases from -1 to -2 to calculate t in Eq. (3.12)
-        a = -1 + Iteration * ((-1) / Max_iteration)
-
-        # Loop counter
-        for i in range(0, N):
-            #
-            for j in range(0, dim):
-                if (
-                    i <= Flame_no
-                ):  # Update the position of the moth with respect to its corresponsing flame
-                    #
-                    # D in Eq. (3.13)
-                    distance_to_flame = abs(sorted_population[i, j] - Moth_pos[i, j])
-                    b = 1
-                    t = (a - 1) * random.random() + 1
-                    #
-                    #                % Eq. (3.12)
-                    Moth_pos[i, j] = (
-                        distance_to_flame * math.exp(b * t) * math.cos(t * 2 * math.pi)
-                        + sorted_population[i, j]
-                    )
-                #            end
-                #
-                if (
-                    i > Flame_no
-                ):  # Upaate the position of the moth with respct to one flame
-                    #
-                    #                % Eq. (3.13)
-                    distance_to_flame = abs(sorted_population[i, j] - Moth_pos[i, j])
-                    b = 1
-                    t = (a - 1) * random.random() + 1
-                    #
-                    #                % Eq. (3.12)
-                    Moth_pos[i, j] = (
-                        distance_to_flame * math.exp(b * t) * math.cos(t * 2 * math.pi)
-                        + sorted_population[Flame_no, j]
-                    )
-
+            Convergence_curve[0] = Best_flame_score
         Convergence_curve[Iteration] = Best_flame_score
-        # Display best fitness along the iteration
-        if Iteration % 1 == 0:
+
+        if verbose:
             print(
                 [
                     "At iteration "
@@ -166,15 +134,19 @@ def MFO(objf, lb, ub, dim, N, Max_iteration):
                 ]
             )
 
-        Iteration = Iteration + 1
-
-    timerEnd = time.time()
+    timer_end = time.time()
     s.endTime = time.strftime("%Y-%m-%d-%H-%M-%S")
-    s.executionTime = timerEnd - timerStart
+    s.executionTime = timer_end - timer_start
     s.convergence = Convergence_curve
     s.optimizer = "MFO"
-    s.bestIndividual = Best_flame_pos
-    s.best_score = Best_flame_score
     s.objfname = objf.__name__
+    s.bestIndividual = Best_flame_pos.copy()
+    s.best_score = float(Best_flame_score)
+    s.best = s.best_score
+    s.lb = lb.copy()
+    s.ub = ub.copy()
+    s.dim = dim
+    s.popnum = N
+    s.maxiers = Max_iteration
 
     return s

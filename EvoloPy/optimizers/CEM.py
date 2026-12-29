@@ -57,6 +57,11 @@ def CEM(objf, lb, ub, dim, PopSize, iters, verbose=True):
     # valid even if every objective evaluation returns inf or nan.
     best_pos = np.clip(lb + mean * span, lb, ub).copy()
 
+    one_minus_alpha = 1.0 - alpha
+    U_clipped = np.empty((PopSize, dim), dtype=float)
+    X = np.empty((PopSize, dim), dtype=float)
+    fitness = np.empty(PopSize, dtype=float)
+
     if verbose:
         print('CEM is optimizing  "' + objf.__name__ + '"')
 
@@ -64,14 +69,14 @@ def CEM(objf, lb, ub, dim, PopSize, iters, verbose=True):
     s.startTime = time.strftime("%Y-%m-%d-%H-%M-%S")
 
     for iteration in range(iters):
-        U_clipped = np.clip(
-            mean + np.sqrt(var) * np.random.standard_normal((PopSize, dim)),
-            0.0,
-            1.0,
-        )
-        X = np.clip(lb + U_clipped * span, lb, ub)
+        Z = np.random.standard_normal((PopSize, dim))
+        np.multiply(Z, np.sqrt(var), out=U_clipped)
+        U_clipped += mean
+        np.clip(U_clipped, 0.0, 1.0, out=U_clipped)
+        np.multiply(U_clipped, span, out=X)
+        X += lb
+        np.clip(X, lb, ub, out=X)
 
-        fitness = np.empty(PopSize, dtype=float)
         for i in range(PopSize):
             candidate = X[i]
             val = float(objf(candidate))
@@ -82,16 +87,20 @@ def CEM(objf, lb, ub, dim, PopSize, iters, verbose=True):
 
         finite_idx = np.where(np.isfinite(fitness))[0]
         if finite_idx.size > 0:
-            order = finite_idx[np.argsort(fitness[finite_idx])]
-            k = min(n_elite, order.size)
-            elites = U_clipped[order[:k]]
+            k = min(n_elite, finite_idx.size)
+            if k < finite_idx.size:
+                f_fin = fitness[finite_idx]
+                elite_idx = finite_idx[np.argpartition(f_fin, k - 1)[:k]]
+            else:
+                elite_idx = finite_idx
+            elites = U_clipped[elite_idx]
             elite_mean = np.mean(elites, axis=0)
             elite_var = np.var(elites, axis=0, ddof=0) if k >= 2 else var
             mean = np.clip(
-                alpha * elite_mean + (1.0 - alpha) * mean, 0.0, 1.0
+                alpha * elite_mean + one_minus_alpha * mean, 0.0, 1.0
             )
             var = np.clip(
-                alpha * elite_var + (1.0 - alpha) * var, var_floor, var_ceil
+                alpha * elite_var + one_minus_alpha * var, var_floor, var_ceil
             )
 
         convergence[iteration] = best_score

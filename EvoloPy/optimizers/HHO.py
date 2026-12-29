@@ -1,180 +1,183 @@
 # -*- coding: utf-8 -*-
-"""
-Created on Thirsday March 21  2019
+"""Harris Hawks Optimization (HHO).
 
-@author: 
-% _____________________________________________________
-% Main paper:
-% Harris hawks optimization: Algorithm and applications
-% Ali Asghar Heidari, Seyedali Mirjalili, Hossam Faris, Ibrahim Aljarah, Majdi Mafarja, Huiling Chen
-% Future Generation Computer Systems, 
-% DOI: https://doi.org/10.1016/j.future.2019.02.028
-% _____________________________________________________
-
+Reference:
+    A. A. Heidari, S. Mirjalili, H. Faris, I. Aljarah, M. Mafarja, and H. Chen,
+    "Harris hawks optimization: Algorithm and applications," Future Generation
+    Computer Systems, vol. 97, pp. 849-872, 2019.
+    DOI: https://doi.org/10.1016/j.future.2019.02.028
 """
-import random
-import numpy
 import math
-from EvoloPy.solution import solution
 import time
 
+import numpy as np
 
-def HHO(objf, lb, ub, dim, SearchAgents_no, Max_iter):
+from EvoloPy.solution import solution
 
-    # dim=30
-    # SearchAgents_no=50
-    # lb=-100
-    # ub=100
-    # Max_iter=500
+_LEVY_BETA = 1.5
+_LEVY_SIGMA = (
+    math.gamma(1.0 + _LEVY_BETA)
+    * math.sin(math.pi * _LEVY_BETA / 2.0)
+    / (math.gamma((1.0 + _LEVY_BETA) / 2.0) * _LEVY_BETA * 2.0 ** ((_LEVY_BETA - 1.0) / 2.0))
+) ** (1.0 / _LEVY_BETA)
 
-    # initialize the location and Energy of the rabbit
-    Rabbit_Location = numpy.zeros(dim)
-    Rabbit_Energy = float("inf")  # change this to -inf for maximization problems
 
-    if not isinstance(lb, list):
-        lb = [lb for _ in range(dim)]
-        ub = [ub for _ in range(dim)]
-    lb = numpy.asarray(lb)
-    ub = numpy.asarray(ub)
+def _as_bounds(bound, dim, name):
+    if isinstance(bound, np.ndarray) and bound.dtype == np.float64 and bound.ndim == 1 and bound.size == dim:
+        return bound
+    if np.isscalar(bound):
+        values = np.full(dim, float(bound), dtype=float)
+    else:
+        values = np.asarray(bound, dtype=float).reshape(-1)
+        if values.size == 1:
+            values = np.full(dim, values.item(), dtype=float)
+    if values.size != dim:
+        raise ValueError(
+            "{} must be a scalar or a sequence of length dim".format(name)
+        )
+    return values
+
+
+def Levy(dim):
+    """Draw a 1-D Levy flight step vector."""
+    u = 0.01 * np.random.standard_normal(dim) * _LEVY_SIGMA
+    v = np.random.standard_normal(dim)
+    return u / np.power(np.abs(v), 1.0 / _LEVY_BETA)
+
+
+def _levy_batch(k, dim):
+    """Draw a batch of k Levy flight step vectors of length dim."""
+    u = 0.01 * np.random.standard_normal((k, dim)) * _LEVY_SIGMA
+    v = np.random.standard_normal((k, dim))
+    return u / np.power(np.abs(v), 1.0 / _LEVY_BETA)
+
+
+def _apply_rapid_dives(objf, X, fitness_arr, dive_idx, base, lb, ub, dim):
+    """Evaluate rapid-dive candidates X1, generating Levy X2 only on failures."""
+    X1 = np.clip(base, lb, ub)
+    fail_local = []
+    for local_k, hi in enumerate(dive_idx):
+        if float(objf(X1[local_k])) < fitness_arr[hi]:
+            X[hi] = X1[local_k]
+        else:
+            fail_local.append(local_k)
+
+    if fail_local:
+        fk = len(fail_local)
+        fail_arr = np.asarray(fail_local, dtype=int)
+        fail_hi = dive_idx[fail_arr]
+        X2 = base[fail_arr] + np.random.standard_normal((fk, dim)) * _levy_batch(fk, dim)
+        np.clip(X2, lb, ub, out=X2)
+        for idx2, hi in enumerate(fail_hi):
+            if float(objf(X2[idx2])) < fitness_arr[hi]:
+                X[hi] = X2[idx2]
+
+
+def HHO(objf, lb, ub, dim, SearchAgents_no, Max_iter, verbose=True):
+    """Harris Hawks Optimization (HHO) optimizer."""
+    if dim < 1 or SearchAgents_no < 1 or Max_iter < 1:
+        raise ValueError("dim, PopSize, and iters must be positive")
+
+    lb = _as_bounds(lb, dim, "lb")
+    ub = _as_bounds(ub, dim, "ub")
+    if np.any(lb > ub):
+        raise ValueError("lb must be less than or equal to ub")
+
+    span = ub - lb
 
     # Initialize the locations of Harris' hawks
-    X = numpy.asarray(
-        [x * (ub - lb) + lb for x in numpy.random.uniform(0, 1, (SearchAgents_no, dim))]
-    )
+    X = np.random.uniform(0.0, 1.0, (SearchAgents_no, dim)) * span + lb
+    np.clip(X, lb, ub, out=X)
 
-    # Initialize convergence
-    convergence_curve = numpy.zeros(Max_iter)
+    Rabbit_Location = X[0].copy()
+    Rabbit_Energy = float("inf")
+    fitness_arr = np.full(SearchAgents_no, float("inf"), dtype=float)
+    convergence_curve = np.zeros(Max_iter, dtype=float)
 
-    ############################
     s = solution()
 
-    print('HHO is now tackling  "' + objf.__name__ + '"')
+    if verbose:
+        print('HHO is now tackling  "' + objf.__name__ + '"')
 
     timerStart = time.time()
     s.startTime = time.strftime("%Y-%m-%d-%H-%M-%S")
-    ############################
 
-    t = 0  # Loop counter
+    for t in range(Max_iter):
+        # Clip entire flock once per iteration
+        np.clip(X, lb, ub, out=X)
 
-    # Main loop
-    while t < Max_iter:
-        for i in range(0, SearchAgents_no):
-
-            # Check boundries
-
-            X[i, :] = numpy.clip(X[i, :], lb, ub)
-
-            # fitness of locations
-            fitness = objf(X[i, :])
-
-            # Update the location of Rabbit
-            if fitness < Rabbit_Energy:  # Change this to > for maximization problem
+        for i in range(SearchAgents_no):
+            fitness = float(objf(X[i]))
+            fitness_arr[i] = fitness
+            if fitness < Rabbit_Energy:
                 Rabbit_Energy = fitness
-                Rabbit_Location = X[i, :].copy()
+                Rabbit_Location = X[i].copy()
 
-        E1 = 2 * (1 - (t / Max_iter))  # factor to show the decreaing energy of rabbit
+        E1 = 2.0 * (1.0 - (t / Max_iter))
+        X_mean = X.mean(axis=0)
 
-        # Update the location of Harris' hawks
-        for i in range(0, SearchAgents_no):
+        E0 = 2.0 * np.random.random(SearchAgents_no) - 1.0
+        Escaping_Energy = E1 * E0
+        abs_E = np.abs(Escaping_Energy)
+        q = np.random.random(SearchAgents_no)
+        r = np.random.random(SearchAgents_no)
+        Jump_strength = 2.0 * (1.0 - np.random.random(SearchAgents_no))
+        rand_idx = np.random.randint(0, SearchAgents_no, SearchAgents_no)
 
-            E0 = 2 * random.random() - 1  # -1<E0<1
-            Escaping_Energy = E1 * (
-                E0
-            )  # escaping energy of rabbit Eq. (3) in the paper
+        m_exp = abs_E >= 1.0
+        m_exp_1 = m_exp & (q < 0.5)
+        m_exp_2 = m_exp & (q >= 0.5)
 
-            # -------- Exploration phase Eq. (1) in paper -------------------
+        m_exploit = ~m_exp
+        m_hard = m_exploit & (r >= 0.5) & (abs_E < 0.5)
+        m_soft = m_exploit & (r >= 0.5) & (abs_E >= 0.5)
+        m_soft_dive = m_exploit & (r < 0.5) & (abs_E >= 0.5)
+        m_hard_dive = m_exploit & (r < 0.5) & (abs_E < 0.5)
 
-            if abs(Escaping_Energy) >= 1:
-                # Harris' hawks perch randomly based on 2 strategy:
-                q = random.random()
-                rand_Hawk_index = math.floor(SearchAgents_no * random.random())
-                X_rand = X[rand_Hawk_index, :]
-                if q < 0.5:
-                    # perch based on other family members
-                    X[i, :] = X_rand - random.random() * abs(
-                        X_rand - 2 * random.random() * X[i, :]
-                    )
+        # Exploration Eq. (1)
+        if np.any(m_exp_1):
+            k = int(np.sum(m_exp_1))
+            X_rand = X[rand_idx[m_exp_1]]
+            r_a = np.random.random(k)[:, None]
+            r_b = np.random.random(k)[:, None]
+            X[m_exp_1] = X_rand - r_a * np.abs(X_rand - 2.0 * r_b * X[m_exp_1])
 
-                elif q >= 0.5:
-                    # perch on a random tall tree (random site inside group's home range)
-                    X[i, :] = (Rabbit_Location - X.mean(0)) - random.random() * (
-                        (ub - lb) * random.random() + lb
-                    )
+        if np.any(m_exp_2):
+            k = int(np.sum(m_exp_2))
+            r_a = np.random.random(k)[:, None]
+            r_b = np.random.random(k)[:, None]
+            X[m_exp_2] = (Rabbit_Location - X_mean) - r_a * (span * r_b + lb)
 
-            # -------- Exploitation phase -------------------
-            elif abs(Escaping_Energy) < 1:
-                # Attacking the rabbit using 4 strategies regarding the behavior of the rabbit
+        # Hard besiege Eq. (6)
+        if np.any(m_hard):
+            X[m_hard] = Rabbit_Location - Escaping_Energy[m_hard, None] * np.abs(
+                Rabbit_Location - X[m_hard]
+            )
 
-                # phase 1: ----- surprise pounce (seven kills) ----------
-                # surprise pounce (seven kills): multiple, short rapid dives by different hawks
+        # Soft besiege Eq. (4)
+        if np.any(m_soft):
+            X[m_soft] = (Rabbit_Location - X[m_soft]) - Escaping_Energy[m_soft, None] * np.abs(
+                Jump_strength[m_soft, None] * Rabbit_Location - X[m_soft]
+            )
 
-                r = random.random()  # probablity of each event
+        # Soft besiege with rapid dives Eq. (10)
+        soft_dive_idx = np.flatnonzero(m_soft_dive)
+        if soft_dive_idx.size > 0:
+            base = Rabbit_Location - Escaping_Energy[soft_dive_idx, None] * np.abs(
+                Jump_strength[soft_dive_idx, None] * Rabbit_Location - X[soft_dive_idx]
+            )
+            _apply_rapid_dives(objf, X, fitness_arr, soft_dive_idx, base, lb, ub, dim)
 
-                if (
-                    r >= 0.5 and abs(Escaping_Energy) < 0.5
-                ):  # Hard besiege Eq. (6) in paper
-                    X[i, :] = (Rabbit_Location) - Escaping_Energy * abs(
-                        Rabbit_Location - X[i, :]
-                    )
-
-                if (
-                    r >= 0.5 and abs(Escaping_Energy) >= 0.5
-                ):  # Soft besiege Eq. (4) in paper
-                    Jump_strength = 2 * (
-                        1 - random.random()
-                    )  # random jump strength of the rabbit
-                    X[i, :] = (Rabbit_Location - X[i, :]) - Escaping_Energy * abs(
-                        Jump_strength * Rabbit_Location - X[i, :]
-                    )
-
-                # phase 2: --------performing team rapid dives (leapfrog movements)----------
-
-                if (
-                    r < 0.5 and abs(Escaping_Energy) >= 0.5
-                ):  # Soft besiege Eq. (10) in paper
-                    # rabbit try to escape by many zigzag deceptive motions
-                    Jump_strength = 2 * (1 - random.random())
-                    X1 = Rabbit_Location - Escaping_Energy * abs(
-                        Jump_strength * Rabbit_Location - X[i, :]
-                    )
-                    X1 = numpy.clip(X1, lb, ub)
-
-                    if objf(X1) < fitness:  # improved move?
-                        X[i, :] = X1.copy()
-                    else:  # hawks perform levy-based short rapid dives around the rabbit
-                        X2 = (
-                            Rabbit_Location
-                            - Escaping_Energy
-                            * abs(Jump_strength * Rabbit_Location - X[i, :])
-                            + numpy.multiply(numpy.random.randn(dim), Levy(dim))
-                        )
-                        X2 = numpy.clip(X2, lb, ub)
-                        if objf(X2) < fitness:
-                            X[i, :] = X2.copy()
-                if (
-                    r < 0.5 and abs(Escaping_Energy) < 0.5
-                ):  # Hard besiege Eq. (11) in paper
-                    Jump_strength = 2 * (1 - random.random())
-                    X1 = Rabbit_Location - Escaping_Energy * abs(
-                        Jump_strength * Rabbit_Location - X.mean(0)
-                    )
-                    X1 = numpy.clip(X1, lb, ub)
-
-                    if objf(X1) < fitness:  # improved move?
-                        X[i, :] = X1.copy()
-                    else:  # Perform levy-based short rapid dives around the rabbit
-                        X2 = (
-                            Rabbit_Location
-                            - Escaping_Energy
-                            * abs(Jump_strength * Rabbit_Location - X.mean(0))
-                            + numpy.multiply(numpy.random.randn(dim), Levy(dim))
-                        )
-                        X2 = numpy.clip(X2, lb, ub)
-                        if objf(X2) < fitness:
-                            X[i, :] = X2.copy()
+        # Hard besiege with rapid dives Eq. (11)
+        hard_dive_idx = np.flatnonzero(m_hard_dive)
+        if hard_dive_idx.size > 0:
+            base = Rabbit_Location - Escaping_Energy[hard_dive_idx, None] * np.abs(
+                Jump_strength[hard_dive_idx, None] * Rabbit_Location - X_mean
+            )
+            _apply_rapid_dives(objf, X, fitness_arr, hard_dive_idx, base, lb, ub, dim)
 
         convergence_curve[t] = Rabbit_Energy
-        if t % 1 == 0:
+        if verbose:
             print(
                 [
                     "At iteration "
@@ -183,7 +186,6 @@ def HHO(objf, lb, ub, dim, SearchAgents_no, Max_iter):
                     + str(Rabbit_Energy)
                 ]
             )
-        t = t + 1
 
     timerEnd = time.time()
     s.endTime = time.strftime("%Y-%m-%d-%H-%M-%S")
@@ -191,21 +193,13 @@ def HHO(objf, lb, ub, dim, SearchAgents_no, Max_iter):
     s.convergence = convergence_curve
     s.optimizer = "HHO"
     s.objfname = objf.__name__
-    s.best_score = Rabbit_Energy
-    s.bestIndividual = Rabbit_Location
+    s.bestIndividual = Rabbit_Location.copy()
+    s.best_score = float(Rabbit_Energy)
+    s.best = s.best_score
+    s.lb = lb.copy()
+    s.ub = ub.copy()
+    s.dim = int(dim)
+    s.popnum = int(SearchAgents_no)
+    s.maxiers = int(Max_iter)
 
     return s
-
-
-def Levy(dim):
-    beta = 1.5
-    sigma = (
-        math.gamma(1 + beta)
-        * math.sin(math.pi * beta / 2)
-        / (math.gamma((1 + beta) / 2) * beta * 2 ** ((beta - 1) / 2))
-    ) ** (1 / beta)
-    u = 0.01 * numpy.random.randn(dim) * sigma
-    v = numpy.random.randn(dim)
-    zz = numpy.power(numpy.absolute(v), (1 / beta))
-    step = numpy.divide(u, zz)
-    return step

@@ -94,81 +94,110 @@ def PTSA(objf, lb, ub, dim, PopSize, iters, verbose=True):
             best_score = fit
             best_pos = X[m].copy()
 
+    acc_up_factor = 1.0 + adapt_rate * (1.0 - target_acc)
+    acc_down_factor = 1.0 - adapt_rate * target_acc
+
     ladder_initialized = bool(np.sum(np.isfinite(fitness)) >= 2)
     temps = _build_ladder(fitness, M, temp_ratio_min, temp_ratio_max)
+    inv_temps = 1.0 / temps
+    neg_inv_temps = -1.0 / np.maximum(temps, 1e-300)
     step = np.clip(
         step_base * np.sqrt(temps / temps[-1]) * 2.0, step_min, step_max
     )
 
+    U_prop = np.empty((M, dim_int), dtype=float)
+    X_prop = np.empty((M, dim_int), dtype=float)
+    f_prop = np.empty(M, dtype=float)
+
     for iteration in range(iters_int):
+        # Vectorized proposals for all M replicas
+        noise = np.random.standard_normal((M, dim_int))
+        noise *= step[:, None]
+        np.add(U, noise, out=U_prop)
+        np.clip(U_prop, 0.0, 1.0, out=U_prop)
+        np.multiply(U_prop, span, out=X_prop)
+        np.add(X_prop, lb, out=X_prop)
+        np.clip(X_prop, lb, ub, out=X_prop)
+
+        # Objective evaluation (only Python loop)
         for m in range(M):
-            u_prop = np.clip(
-                U[m] + step[m] * np.random.standard_normal(dim_int), 0.0, 1.0
-            )
-            x_prop = np.clip(lb + u_prop * span, lb, ub)
-            f_prop = float(objf(x_prop))
+            f_prop[m] = float(objf(X_prop[m]))
 
-            if np.isfinite(f_prop) and f_prop < best_score:
-                best_score = f_prop
-                best_pos = x_prop.copy()
+        prop_fin = np.isfinite(f_prop)
+        if np.any(prop_fin):
+            best_rel = int(np.argmin(np.where(prop_fin, f_prop, np.inf)))
+            best_cand = float(f_prop[best_rel])
+            if best_cand < best_score:
+                best_score = best_cand
+                best_pos = X_prop[best_rel].copy()
 
-            accepted = False
-            if np.isfinite(f_prop) and not np.isfinite(fitness[m]):
-                accepted = True
-            elif np.isfinite(f_prop) and np.isfinite(fitness[m]):
-                df = f_prop - fitness[m]
-                if df <= 0.0:
-                    accepted = True
-                else:
-                    arg = -df / max(temps[m], 1e-300)
-                    if arg > -700.0 and np.random.random() < math.exp(
-                        min(0.0, arg)
-                    ):
-                        accepted = True
+        # Vectorized Metropolis acceptance and step-size adaptation
+        fit_fin = np.isfinite(fitness)
+        accepted = prop_fin & (~fit_fin)
+        both_fin = prop_fin & fit_fin
+        if np.any(both_fin):
+            df = f_prop[both_fin] - fitness[both_fin]
+            down = df <= 0.0
+            up_accept = np.zeros(df.shape, dtype=bool)
+            up = ~down
+            if np.any(up):
+                arg = df[up] * neg_inv_temps[both_fin][up]
+                can_exp = arg > -700.0
+                if np.any(can_exp):
+                    draws = np.random.random(int(np.count_nonzero(can_exp)))
+                    up_acc_sub = np.zeros(arg.shape, dtype=bool)
+                    up_acc_sub[can_exp] = draws < np.exp(
+                        np.minimum(0.0, arg[can_exp])
+                    )
+                    up_accept[up] = up_acc_sub
+            accepted[both_fin] = down | up_accept
 
-            if accepted:
-                U[m] = u_prop
-                fitness[m] = f_prop
-                step[m] = min(
-                    step_max,
-                    step[m] * (1.0 + adapt_rate * (1.0 - target_acc)),
-                )
-            else:
-                step[m] = max(
-                    step_min,
-                    step[m] * (1.0 - adapt_rate * target_acc),
-                )
+        if np.any(accepted):
+            U[accepted] = U_prop[accepted]
+            fitness[accepted] = f_prop[accepted]
+
+        step *= np.where(accepted, acc_up_factor, acc_down_factor)
+        np.clip(step, step_min, step_max, out=step)
 
         if not ladder_initialized and int(np.sum(np.isfinite(fitness))) >= 2:
             temps = _build_ladder(fitness, M, temp_ratio_min, temp_ratio_max)
+            inv_temps = 1.0 / temps
+            neg_inv_temps = -1.0 / np.maximum(temps, 1e-300)
             step = np.clip(
                 step_base * np.sqrt(temps / temps[-1]) * 2.0, step_min, step_max
             )
             ladder_initialized = True
 
-        # Alternating even/odd adjacent replica exchanges
+        # Vectorized alternating even/odd adjacent replica exchanges
         start = iteration % 2
-        for i in range(start, M - 1, 2):
-            j = i + 1
-            do_swap = False
-            if np.isfinite(fitness[i]) and np.isfinite(fitness[j]):
-                log_p = (1.0 / temps[i] - 1.0 / temps[j]) * (
-                    fitness[i] - fitness[j]
+        if M - 1 > start:
+            idx_i = np.arange(start, M - 1, 2)
+            idx_j = idx_i + 1
+            fi = fitness[idx_i]
+            fj = fitness[idx_j]
+            fi_fin = np.isfinite(fi)
+            fj_fin = np.isfinite(fj)
+            swap = (~fi_fin) & fj_fin
+            both = fi_fin & fj_fin
+            if np.any(both):
+                log_p = (inv_temps[idx_i[both]] - inv_temps[idx_j[both]]) * (
+                    fi[both] - fj[both]
                 )
-                if log_p >= 0.0:
-                    do_swap = True
-                elif log_p > -700.0 and np.random.random() < math.exp(log_p):
-                    do_swap = True
-            elif not np.isfinite(fitness[i]) and np.isfinite(fitness[j]):
-                do_swap = True
-
-            if do_swap:
-                u_tmp = U[i].copy()
-                U[i] = U[j]
-                U[j] = u_tmp
-                f_tmp = fitness[i]
-                fitness[i] = fitness[j]
-                fitness[j] = f_tmp
+                both_swap = log_p >= 0.0
+                need_rand = (~both_swap) & (log_p > -700.0)
+                if np.any(need_rand):
+                    draws = np.random.random(int(np.count_nonzero(need_rand)))
+                    both_swap[need_rand] = draws < np.exp(log_p[need_rand])
+                swap[both] = both_swap
+            if np.any(swap):
+                si = idx_i[swap]
+                sj = idx_j[swap]
+                u_tmp = U[si].copy()
+                U[si] = U[sj]
+                U[sj] = u_tmp
+                f_tmp = fitness[si].copy()
+                fitness[si] = fitness[sj]
+                fitness[sj] = f_tmp
 
         convergence[iteration] = best_score
         if verbose:

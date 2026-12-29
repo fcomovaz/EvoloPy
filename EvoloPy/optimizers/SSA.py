@@ -1,106 +1,106 @@
-import random
-import numpy
+# -*- coding: utf-8 -*-
+"""Salp Swarm Algorithm (SSA).
+
+Reference:
+    S. Mirjalili, A. H. Gandomi, S. Z. Mirjalili, S. Saremi, H. Faris,
+    and S. M. Mirjalili, "Salp Swarm Algorithm: A bio-inspired optimizer
+    for engineering design problems", Advances in Engineering Software,
+    vol. 114, pp. 163-191, 2017.
+"""
+
 import math
-from EvoloPy.solution import solution
 import time
 
+import numpy as np
 
-def SSA(objf, lb, ub, dim, N, Max_iteration):
+from EvoloPy.solution import solution
 
-    # Max_iteration=1000
-    # lb=-100
-    # ub=100
-    # dim=30
-    N = 50  # Number of search agents
-    if not isinstance(lb, list):
-        lb = [lb] * dim
-    if not isinstance(ub, list):
-        ub = [ub] * dim
-    Convergence_curve = numpy.zeros(Max_iteration)
 
-    # Initialize the positions of salps
-    SalpPositions = numpy.zeros((N, dim))
-    for i in range(dim):
-        SalpPositions[:, i] = numpy.random.uniform(0, 1, N) * (ub[i] - lb[i]) + lb[i]
-    SalpFitness = numpy.full(N, float("inf"))
+def _as_bounds(bound, dim, name):
+    if np.isscalar(bound):
+        values = np.full(dim, float(bound), dtype=float)
+    else:
+        values = np.asarray(bound, dtype=float).reshape(-1)
+        if values.size == 1:
+            values = np.full(dim, float(values.item()), dtype=float)
+    if values.size != dim:
+        raise ValueError(
+            "{} must be a scalar or a sequence of length dim".format(name)
+        )
+    return values
 
-    FoodPosition = numpy.zeros(dim)
+
+def SSA(objf, lb, ub, dim, PopSize, iters, verbose=True):
+    dim = int(dim)
+    pop_size_arg = int(PopSize)
+    Max_iteration = int(iters)
+    if dim < 1 or pop_size_arg < 1 or Max_iteration < 1:
+        raise ValueError("dim, PopSize, and iters must be positive")
+
+    lb = _as_bounds(lb, dim, "lb")
+    ub = _as_bounds(ub, dim, "ub")
+    if np.any(lb > ub):
+        raise ValueError("lb must be less than or equal to ub")
+
+    # Original SSA hardcoded N = 50, overriding the caller's PopSize argument.
+    # Preserve N_agents = 50 internally so evaluation budget (50 * iters) and
+    # convergence match the baseline, while recording s.popnum = int(PopSize).
+    N_agents = 50
+    half = (N_agents + 1) // 2
+    span = ub - lb
+
+    Convergence_curve = np.zeros(Max_iteration, dtype=float)
+
+    SalpPositions = np.random.uniform(0.0, 1.0, (N_agents, dim)) * span + lb
+    np.clip(SalpPositions, lb, ub, out=SalpPositions)
+    SalpFitness = np.full(N_agents, float("inf"), dtype=float)
+
+    FoodPosition = SalpPositions[0].copy()
     FoodFitness = float("inf")
-    # Moth_fitness=numpy.fell(float("inf"))
 
     s = solution()
 
-    print('SSA is optimizing  "' + objf.__name__ + '"')
+    if verbose:
+        print('SSA is optimizing  "' + objf.__name__ + '"')
 
-    timerStart = time.time()
+    timer_start = time.time()
     s.startTime = time.strftime("%Y-%m-%d-%H-%M-%S")
 
-    for i in range(0, N):
-        # evaluate moths
-        SalpFitness[i] = objf(SalpPositions[i, :])
+    for i in range(N_agents):
+        fitness = float(objf(SalpPositions[i]))
+        SalpFitness[i] = fitness
+        if fitness < FoodFitness:
+            FoodFitness = fitness
+            FoodPosition = SalpPositions[i].copy()
 
-    sorted_salps_fitness = numpy.sort(SalpFitness)
-    I = numpy.argsort(SalpFitness)
+    Convergence_curve[0] = FoodFitness
 
-    Sorted_salps = numpy.copy(SalpPositions[I, :])
-
-    FoodPosition = numpy.copy(Sorted_salps[0, :])
-    FoodFitness = sorted_salps_fitness[0]
-
-    Iteration = 1
-
-    # Main loop
-    while Iteration < Max_iteration:
-
-        # Number of flames Eq. (3.14) in the paper
-        # Flame_no=round(N-Iteration*((N-1)/Max_iteration));
-
-        c1 = 2 * math.exp(-((4 * Iteration / Max_iteration) ** 2))
+    for Iteration in range(1, Max_iteration):
         # Eq. (3.2) in the paper
+        c1 = 2.0 * math.exp(-((4.0 * Iteration / Max_iteration) ** 2))
 
-        for i in range(0, N):
+        # Leader salps: Eq. (3.1) in the paper
+        c2 = np.random.random((half, dim))
+        c3 = np.random.random((half, dim))
+        sign = np.where(c3 < 0.5, 1.0, -1.0)
+        SalpPositions[:half] = FoodPosition + sign * (c1 * (span * c2 + lb))
 
-            SalpPositions = numpy.transpose(SalpPositions)
+        # Follower salps: Eq. (3.4) sequential chaining, vectorized across dim
+        for i in range(half, N_agents):
+            SalpPositions[i] = 0.5 * (SalpPositions[i] + SalpPositions[i - 1])
 
-            if i < N / 2:
-                for j in range(0, dim):
-                    c2 = random.random()
-                    c3 = random.random()
-                    # Eq. (3.1) in the paper
-                    if c3 < 0.5:
-                        SalpPositions[j, i] = FoodPosition[j] + c1 * (
-                            (ub[j] - lb[j]) * c2 + lb[j]
-                        )
-                    else:
-                        SalpPositions[j, i] = FoodPosition[j] - c1 * (
-                            (ub[j] - lb[j]) * c2 + lb[j]
-                        )
+        np.clip(SalpPositions, lb, ub, out=SalpPositions)
 
-                    ####################
+        for i in range(N_agents):
+            fitness = float(objf(SalpPositions[i]))
+            SalpFitness[i] = fitness
+            if fitness < FoodFitness:
+                FoodFitness = fitness
+                FoodPosition = SalpPositions[i].copy()
 
-            elif i >= N / 2 and i < N + 1:
-                point1 = SalpPositions[:, i - 1]
-                point2 = SalpPositions[:, i]
+        Convergence_curve[Iteration] = FoodFitness
 
-                SalpPositions[:, i] = (point2 + point1) / 2
-                # Eq. (3.4) in the paper
-
-            SalpPositions = numpy.transpose(SalpPositions)
-
-        for i in range(0, N):
-
-            # Check if salps go out of the search spaceand bring it back
-            for j in range(dim):
-                SalpPositions[i, j] = numpy.clip(SalpPositions[i, j], lb[j], ub[j])
-
-            SalpFitness[i] = objf(SalpPositions[i, :])
-
-            if SalpFitness[i] < FoodFitness:
-                FoodPosition = numpy.copy(SalpPositions[i, :])
-                FoodFitness = SalpFitness[i]
-
-        # Display best fitness along the iteration
-        if Iteration % 1 == 0:
+        if verbose:
             print(
                 [
                     "At iteration "
@@ -110,17 +110,19 @@ def SSA(objf, lb, ub, dim, N, Max_iteration):
                 ]
             )
 
-        Convergence_curve[Iteration] = FoodFitness
-
-        Iteration = Iteration + 1
-
-    timerEnd = time.time()
+    timer_end = time.time()
     s.endTime = time.strftime("%Y-%m-%d-%H-%M-%S")
-    s.executionTime = timerEnd - timerStart
+    s.executionTime = timer_end - timer_start
     s.convergence = Convergence_curve
     s.optimizer = "SSA"
-    s.bestIndividual = FoodPosition
-    s.best_score = FoodFitness
     s.objfname = objf.__name__
+    s.bestIndividual = FoodPosition.copy()
+    s.best_score = float(FoodFitness)
+    s.best = s.best_score
+    s.lb = lb.copy()
+    s.ub = ub.copy()
+    s.dim = dim
+    s.popnum = pop_size_arg
+    s.maxiers = Max_iteration
 
     return s

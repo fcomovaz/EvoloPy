@@ -1,108 +1,109 @@
-""" JAYA Algorithm """
+# -*- coding: utf-8 -*-
+"""JAYA Algorithm.
 
-import random
-import numpy
-import math
-from EvoloPy.solution import solution
+Reference:
+    R. V. Rao, "Jaya: A simple and new optimization algorithm for solving
+    constrained and unconstrained optimization problems," International Journal
+    of Industrial Engineering Computations, vol. 7, pp. 19-34, 2016.
+"""
 import time
 
+import numpy as np
 
-def JAYA(objf, lb, ub, dim, SearchAgents_no, Max_iter):
+from EvoloPy.solution import solution
 
-    # Best and Worst position initialization
-    Best_pos = numpy.zeros(dim)
-    Best_score = float("inf")
 
-    Worst_pos = numpy.zeros(dim)
-    Worst_score = float(0)
-
-    fitness_matrix = numpy.zeros((SearchAgents_no))
-
-    if not isinstance(lb, list):
-        lb = [lb] * dim
-    if not isinstance(ub, list):
-        ub = [ub] * dim
-
-    # Initialize the positions of search agents
-    Positions = numpy.zeros((SearchAgents_no, dim))
-    for i in range(dim):
-        Positions[:, i] = (
-            numpy.random.uniform(0, 1, SearchAgents_no) * (ub[i] - lb[i]) + lb[i]
+def _as_bounds(bound, dim, name):
+    if isinstance(bound, np.ndarray) and bound.dtype == np.float64 and bound.ndim == 1 and bound.size == dim:
+        return bound
+    if np.isscalar(bound):
+        values = np.full(dim, float(bound), dtype=float)
+    else:
+        values = np.asarray(bound, dtype=float).reshape(-1)
+        if values.size == 1:
+            values = np.full(dim, values.item(), dtype=float)
+    if values.size != dim:
+        raise ValueError(
+            "{} must be a scalar or a sequence of length dim".format(name)
         )
+    return values
 
-    for i in range(0, SearchAgents_no):
 
-        # Return back the search agents that go beyond the boundaries of the search space
-        for j in range(dim):
-            Positions[i, j] = numpy.clip(Positions[i, j], lb[j], ub[j])
+def JAYA(objf, lb, ub, dim, SearchAgents_no, Max_iter, verbose=True):
+    """JAYA optimizer."""
+    if dim < 1 or SearchAgents_no < 1 or Max_iter < 1:
+        raise ValueError("dim, PopSize, and iters must be positive")
 
-        # Calculate objective function for each search agent
-        fitness = objf(Positions[i])
-        fitness_matrix[i] = fitness
+    lb = _as_bounds(lb, dim, "lb")
+    ub = _as_bounds(ub, dim, "ub")
+    if np.any(lb > ub):
+        raise ValueError("lb must be less than or equal to ub")
 
-        if fitness < Best_score:
-            Best_score = fitness  # Update Best_Score
-            Best_pos = Positions[i]
+    # Initialize positions vectorized within bounds
+    Positions = np.random.uniform(0.0, 1.0, (SearchAgents_no, dim)) * (ub - lb) + lb
+    np.clip(Positions, lb, ub, out=Positions)
 
-        if fitness > Worst_score:
-            Worst_score = fitness  # Update Worst_Score
-            Worst_pos = Positions[i]
+    Best_pos = Positions[0].copy()
+    Best_score = float("inf")
+    Worst_pos = Positions[0].copy()
+    Worst_score = -float("inf")
 
-    Convergence_curve = numpy.zeros(Max_iter)
+    fitness_matrix = np.empty(SearchAgents_no, dtype=float)
+    Convergence_curve = np.zeros(Max_iter, dtype=float)
+
     s = solution()
 
-    # Loop counter
-    print('JAYA is optimizing  "' + objf.__name__ + '"')
+    if verbose:
+        print('JAYA is optimizing  "' + objf.__name__ + '"')
 
     timerStart = time.time()
     s.startTime = time.strftime("%Y-%m-%d-%H-%M-%S")
 
-    # Main loop
-    for l in range(0, Max_iter):
+    # Evaluate initial population
+    for i in range(SearchAgents_no):
+        fitness = float(objf(Positions[i]))
+        fitness_matrix[i] = fitness
+        if fitness < Best_score:
+            Best_score = fitness
+            Best_pos = Positions[i].copy()
+        if fitness > Worst_score:
+            Worst_score = fitness
+            # Keep a live row view to match legacy EvoloPy JAYA behavior:
+            # as Positions[worst_idx] improves, Worst_pos tracks it instead of
+            # staying frozen at the initial random worst corner.
+            Worst_pos = Positions[i]
 
-        # Update the Position of search agents
-        for i in range(0, SearchAgents_no):
-            New_Position = numpy.zeros(dim)
-            for j in range(0, dim):
+    for l in range(Max_iter):
+        # Vectorized JAYA update
+        r1 = np.random.random((SearchAgents_no, dim))
+        r2 = np.random.random((SearchAgents_no, dim))
+        abs_pos = np.abs(Positions)
+        New_Positions = (
+            Positions
+            + r1 * (Best_pos - abs_pos)
+            - r2 * (Worst_pos - abs_pos)
+        )
+        np.clip(New_Positions, lb, ub, out=New_Positions)
 
-                # Update r1, r2
-                r1 = random.random()
-                r2 = random.random()
-
-                # JAYA Equation
-                New_Position[j] = (
-                    Positions[i][j]
-                    + r1 * (Best_pos[j] - abs(Positions[i, j]))
-                    - r2 * (Worst_pos[j] - abs(Positions[i, j]))
-                )
-
-                # checking if New_Position[j] lies in search space
-                if New_Position[j] > ub[j]:
-                    New_Position[j] = ub[j]
-                if New_Position[j] < lb[j]:
-                    New_Position[j] = lb[j]
-
-            new_fitness = objf(New_Position)
-            current_fit = fitness_matrix[i]
-
-            # replacing current element with new element if it has better fitness
-            if new_fitness < current_fit:
-                Positions[i] = New_Position
+        for i in range(SearchAgents_no):
+            new_fitness = float(objf(New_Positions[i]))
+            if new_fitness < fitness_matrix[i]:
+                Positions[i] = New_Positions[i]
                 fitness_matrix[i] = new_fitness
 
-        # finding the best and worst element
-        for i in range(SearchAgents_no):
-            if fitness_matrix[i] < Best_score:
-                Best_score = fitness_matrix[i]
-                Best_pos = Positions[i, :].copy()
+        best_idx = int(np.argmin(fitness_matrix))
+        if fitness_matrix[best_idx] < Best_score:
+            Best_score = float(fitness_matrix[best_idx])
+            Best_pos = Positions[best_idx].copy()
 
-            if fitness_matrix[i] > Worst_score:
-                Worst_score = fitness_matrix[i]
-                Worst_pos = Positions[i, :].copy()
+        worst_idx = int(np.argmax(fitness_matrix))
+        if fitness_matrix[worst_idx] > Worst_score:
+            Worst_score = float(fitness_matrix[worst_idx])
+            Worst_pos = Positions[worst_idx]
 
         Convergence_curve[l] = Best_score
 
-        if l % 1 == 0:
+        if verbose:
             print(
                 ["At iteration " + str(l) + " the best fitness is " + str(Best_score)]
             )
@@ -112,8 +113,14 @@ def JAYA(objf, lb, ub, dim, SearchAgents_no, Max_iter):
     s.executionTime = timerEnd - timerStart
     s.convergence = Convergence_curve
     s.optimizer = "JAYA"
-    s.bestIndividual = Best_pos
-    s.best_score = Best_score
     s.objfname = objf.__name__
+    s.bestIndividual = Best_pos.copy()
+    s.best_score = float(Best_score)
+    s.best = s.best_score
+    s.lb = lb.copy()
+    s.ub = ub.copy()
+    s.dim = int(dim)
+    s.popnum = int(SearchAgents_no)
+    s.maxiers = int(Max_iter)
 
     return s

@@ -1,426 +1,271 @@
-"""
-Created on Sat May 24 20:18:05 2024
+# -*- coding: utf-8 -*-
+"""Genetic Algorithm (GA).
 
-@author: EVOML Research Group
+Reference:
+    J. H. Holland, "Adaptation in Natural and Artificial Systems,"
+    University of Michigan Press, 1975.
 """
-import numpy as np
-import random
 import time
-import sys
+
+import numpy as np
 
 from EvoloPy.solution import solution
 
 
+def _as_bounds(bound, dim, name):
+    if isinstance(bound, np.ndarray) and bound.dtype == np.float64 and bound.ndim == 1 and bound.size == dim:
+        return bound
+    if np.isscalar(bound):
+        values = np.full(dim, float(bound), dtype=float)
+    else:
+        values = np.asarray(bound, dtype=float).reshape(-1)
+        if values.size == 1:
+            values = np.full(dim, values.item(), dtype=float)
+    if values.size != dim:
+        raise ValueError(
+            "{} must be a scalar or a sequence of length dim".format(name)
+        )
+    return values
+
+
+def _build_cumulative_probs(scores, popSize):
+    scores_arr = np.asarray(scores, dtype=float)
+    finite_mask = np.isfinite(scores_arr)
+    if not np.any(finite_mask):
+        return None
+    max_score = np.max(scores_arr[finite_mask])
+    inverted = np.where(finite_mask, max_score - scores_arr, 0.0)
+    if np.all(inverted == inverted[0]):
+        return None
+    total = float(np.sum(inverted))
+    if not np.isfinite(total) or total <= 0.0:
+        return None
+    cumulative_probs = np.cumsum(inverted / total)
+    cumulative_probs[-1] = 1.0
+    return cumulative_probs
+
+
+def _select_parent_pairs(cumulative_probs, popSize, n_pairs):
+    if popSize <= 1:
+        zeros = np.zeros(n_pairs, dtype=int)
+        return zeros, zeros
+
+    if cumulative_probs is None:
+        p1 = np.random.randint(0, popSize, n_pairs)
+        p2 = np.random.randint(0, popSize - 1, n_pairs)
+        p2 += p2 >= p1
+        return p1, p2
+
+    p1 = np.searchsorted(cumulative_probs, np.random.random(n_pairs), side="left")
+    np.clip(p1, 0, popSize - 1, out=p1)
+    p2 = np.searchsorted(cumulative_probs, np.random.random(n_pairs), side="left")
+    np.clip(p2, 0, popSize - 1, out=p2)
+
+    collisions = np.flatnonzero(p2 == p1)
+    attempts = 0
+    while collisions.size > 0 and attempts < 10:
+        new_p2 = np.searchsorted(
+            cumulative_probs, np.random.random(collisions.size), side="left"
+        )
+        np.clip(new_p2, 0, popSize - 1, out=new_p2)
+        p2[collisions] = new_p2
+        collisions = collisions[p2[collisions] == p1[collisions]]
+        attempts += 1
+
+    if collisions.size > 0:
+        fallback = np.random.randint(0, popSize - 1, collisions.size)
+        fallback += fallback >= p1[collisions]
+        p2[collisions] = fallback
+
+    return p1, p2
+
+
 def crossoverPopulaton(population, scores, popSize, crossoverProbability, keep):
-    """
-    The crossover of all individuals
+    """Perform roulette-wheel selection and single-point crossover across the population."""
+    population = np.asarray(population)
+    newPopulation = np.empty_like(population)
+    keep = min(keep, popSize)
+    if keep > 0:
+        newPopulation[:keep] = population[:keep]
 
-    Parameters
-    ----------
-    population : list
-        The list of indiiduals
-    scores : list
-        The list of fitness values for each individual
-    popSize: int
-        Number of chrmosome in a population
-    crossoverProbability: float
-        The probability of crossing a pair of individuals
-    keep: int
-        Number of best individuals to keep to the next generation which have high scores
+    remaining = popSize - keep
+    if remaining <= 0:
+        return newPopulation
 
+    n_pairs = (remaining + 1) // 2
+    dim = population.shape[1]
 
-    Returns
-    -------
-    N/A
-    """
+    cumulative_probs = _build_cumulative_probs(scores, popSize)
+    p1_ids, p2_ids = _select_parent_pairs(cumulative_probs, popSize, n_pairs)
 
-    # Step 1: Initialize a new population array. Keep the best individuals as is.
-    newPopulation = np.zeros_like(population)  # Create an array of zeros with the same shape as the population
-    newPopulation[0:keep] = population[0:keep]  # Keep the top 'keep' best individuals in the new population
+    parents1 = population[p1_ids]
+    parents2 = population[p2_ids]
+    do_cross = np.random.random(n_pairs) < crossoverProbability
+    cross_points = np.random.randint(0, dim, n_pairs)
+    col_idx = np.arange(dim)
+    mask = (col_idx < cross_points[:, None]) | (~do_cross[:, None])
 
-    # Step 2: Create pairs of parents and generate offspring
-    for i in range(keep, popSize, 2):  # Start from 'keep' and go up to population size, step by 2 to select pairs
-        # Pair selection: Choose two parents from the population
-        parent1, parent2 = pairSelection(population, scores, popSize)
-        individualLength = len(parent1)  # Get the length of the individual (assumed to be same for all)
+    offspring1 = np.where(mask, parents1, parents2)
+    offspring2 = np.where(mask, parents2, parents1)
 
-        # Step 3: Perform crossover if random probability is below crossoverProbability
-        if random.random() < crossoverProbability:
-            offspring1, offspring2 = crossover(individualLength, parent1, parent2)  # Perform crossover to produce two offspring
-        else:
-            # If no crossover occurs, the offspring are copies of the parents
-            offspring1 = parent1.copy()
-            offspring2 = parent2.copy()
-
-        # Step 4: Add the new offspring to the new population
-        newPopulation[i] = offspring1
-        newPopulation[i + 1] = offspring2
+    if remaining % 2 == 0:
+        newPopulation[keep::2] = offspring1
+        newPopulation[keep + 1 :: 2] = offspring2
+    else:
+        newPopulation[keep::2] = offspring1
+        newPopulation[keep + 1 :: 2] = offspring2[:-1]
 
     return newPopulation
 
 
 def mutatePopulaton(population, popSize, mutationProbability, keep, lb, ub):
-    """
-    The mutation of all individuals
+    """Mutate non-elite individuals in-place according to mutationProbability."""
+    if keep >= popSize:
+        return
 
-    Parameters
-    ----------
-    population : list
-        The list of individuals
-    popSize: int
-        Number of chrmosome in a population
-    mutationProbability: float
-        The probability of mutating an individual
-    keep: int
-        Number of best individuals to keep without mutating for the next generation
-    lb: list
-        lower bound limit list
-    ub: list
-        Upper bound limit list
+    n_candidates = popSize - keep
+    mut_mask = np.random.random(n_candidates) < mutationProbability
+    selected = np.flatnonzero(mut_mask) + keep
+    n_mut = selected.size
+    if n_mut == 0:
+        return
 
-    Returns
-    -------
-    N/A
-    """
-    
-    # Step 1: Start from the 'keep' individuals and iterate through the rest of the population
-    for i in range(keep, popSize):
-        # Step 2: Decide if mutation occurs based on mutationProbability
-        if random.random() < mutationProbability:
-            # Step 3: Perform mutation on the selected individual
-            mutation(population[i], len(population[i]), lb, ub)
+    dim = population.shape[1]
+    lb_arr = _as_bounds(lb, dim, "lb")
+    ub_arr = _as_bounds(ub, dim, "ub")
+    cols = np.random.randint(0, dim, n_mut)
+    population[selected, cols] = (
+        lb_arr[cols] + np.random.random(n_mut) * (ub_arr[cols] - lb_arr[cols])
+    )
+
 
 def pairSelection(population, scores, popSize):
-    """
-    This is used to select one pair of parents using roulette Wheel Selection mechanism
-
-    Parameters
-    ----------
-    population : list
-        The list of individuals
-    scores : list
-        The list of fitness values for each individual
-    popSize: int
-        Number of chrmosome in a population
-
-    Returns
-    -------
-    list
-        parent1: The first parent individual of the pair
-    list
-        parent2: The second parent individual of the pair
-    """
-
-    def rouletteWheelSelectionId(inverted_scores, popSize):
-
-        # Step 1: Check if all scores are identical
-        if len(set(inverted_scores)) == 1:
-            # If all scores are the same, perform random selection
-            return random.randint(0, popSize - 1)
-        
-        # Step 2: Calculate the total fitness of the population
-        total_fitness = sum(inverted_scores)
-        
-        # Step 3: Normalize the inverted scores to create probabilities
-        normalized_scores = [score / total_fitness for score in inverted_scores]
-        
-        # Step 4: Generate cumulative probabilities for roulette wheel
-        cumulative_probs = np.cumsum(normalized_scores)
-        
-        # Step 5: Select a random number between 0 and 1
-        random_num = random.random()
-        
-        # Step 6: Find the first index where the random number is less than or equal to the cumulative probability
-        for i, cumulative_prob in enumerate(cumulative_probs):
-            if random_num <= cumulative_prob:
-                return i
-
-    # Step A: Invert scores so lower scores (better fitness) have higher probabilities
-    max_score = max(scores)
-    inverted_scores = [max_score - score for score in scores]
-
-    # Step B: Select the first parent using the roulette wheel mechanism
-    parent1Id = rouletteWheelSelectionId(inverted_scores, popSize)
-    parent1 = population[parent1Id].copy()  # Copy the selected parent to avoid altering the original population
-
-    # Step C: Select the second parent, ensuring it's different from the first parent
-    parent2Id = parent1Id
-    while parent2Id == parent1Id:  # Keep selecting until a different parent is chosen
-        parent2Id = rouletteWheelSelectionId(inverted_scores, popSize)
-    parent2 = population[parent2Id].copy()  # Copy the selected parent to avoid altering the original population
-
-    # Return the selected pair of parents
-    return parent1, parent2
+    """Select two distinct parents using roulette-wheel selection."""
+    population = np.asarray(population)
+    cumulative_probs = _build_cumulative_probs(scores, popSize)
+    p1_ids, p2_ids = _select_parent_pairs(cumulative_probs, popSize, 1)
+    return population[p1_ids[0]].copy(), population[p2_ids[0]].copy()
 
 
 def crossover(individualLength, parent1, parent2):
-    """
-    The crossover operator of a two individuals
-
-    Parameters
-    ----------
-    individualLength: int
-        The maximum index of the crossover
-    parent1 : list
-        The first parent individual of the pair
-    parent2 : list
-        The second parent individual of the pair
-
-    Returns
-    -------
-    list
-        offspring1: The first updated parent individual of the pair
-    list
-        offspring2: The second updated parent individual of the pair
-    """
-
-    # The point at which crossover takes place between two parents.
-    crossover_point = random.randint(0, individualLength - 1)
-    # The new offspring will have its first half of its genes taken from the first parent and second half of its genes taken from the second parent.
+    """Single-point crossover operator for a pair of individuals."""
+    crossover_point = int(np.random.randint(0, individualLength))
     offspring1 = np.concatenate([parent1[:crossover_point], parent2[crossover_point:]])
-    # The new offspring will have its first half of its genes taken from the second parent and second half of its genes taken from the first parent.
     offspring2 = np.concatenate([parent2[:crossover_point], parent1[crossover_point:]])
-
     return offspring1, offspring2
 
 
 def mutation(individual, individualLength, lb, ub):
-    """
-    The mutation operator of a single individual
+    """Randomly mutate one gene of an individual within [lb, ub]."""
+    mutationIndex = int(np.random.randint(0, individualLength))
+    lo = float(lb[mutationIndex])
+    hi = float(ub[mutationIndex])
+    individual[mutationIndex] = lo + np.random.random() * (hi - lo)
 
-    Parameters
-    ----------
-    individual : list
-        A generated individual after the crossover
-    individualLength: int
-        The maximum index of the crossover
-    lb: list
-        lower bound limit list
-    ub: list
-        Upper bound limit list
-
-    Returns
-    -------
-    N/A
-    """
-    
-    # Generate a random index within the bounds of the individual's length
-    mutationIndex = random.randint(0, individualLength - 1)
-    # Assign a new value to the individual at the mutation index
-    # The new value is a random number within the bounds specified by lb and ub for the chosen index
-    individual[mutationIndex] = random.uniform(lb[mutationIndex], ub[mutationIndex])
 
 def clearDups(Population, lb, ub):
-
-    """
-    It removes individuals duplicates and replace them with random ones
-
-    Parameters
-    ----------
-    objf : function
-        The objective function selected
-    lb: list
-        lower bound limit list
-    ub: list
-        Upper bound limit list
-
-    Returns
-    -------
-    list
-        newPopulation: the updated list of individuals
-    """
-    # Step 1: Remove duplicate individuals from the population using np.unique, keeping only unique rows
+    """Remove duplicate individuals and replace them with random individuals."""
     newPopulation = np.unique(Population, axis=0)
-
-    # Step 2: Calculate the old and new population sizes
     oldLen = len(Population)
     newLen = len(newPopulation)
 
-    # Step 3: If there were duplicates (i.e., the new population size is smaller), add random individuals
     if newLen < oldLen:
-        # Calculate how many duplicates were removed
         nDuplicates = oldLen - newLen
-
-        # Step 4: Generate random new individuals to replace the duplicates
-        randomIndividuals = np.random.uniform(0, 1, (nDuplicates, len(Population[0]))) * (np.array(ub) - np.array(lb)) + np.array(lb)
-        
-        # Step 5: Append the random individuals to the new population
-        newPopulation = np.append(newPopulation, randomIndividuals, axis=0)
+        dim = Population.shape[1]
+        lb_arr = _as_bounds(lb, dim, "lb")
+        ub_arr = _as_bounds(ub, dim, "ub")
+        randomIndividuals = (
+            np.random.uniform(0.0, 1.0, (nDuplicates, dim)) * (ub_arr - lb_arr)
+            + lb_arr
+        )
+        newPopulation = np.vstack((newPopulation, randomIndividuals))
 
     return newPopulation
 
 
 def calculateCost(objf, population, popSize, lb, ub):
+    """Clip the population to [lb, ub] and evaluate objective values."""
+    scores = np.full(popSize, np.inf, dtype=float)
+    dim = population.shape[1]
+    lb_arr = _as_bounds(lb, dim, "lb")
+    ub_arr = _as_bounds(ub, dim, "ub")
+    np.clip(population, lb_arr, ub_arr, out=population)
 
-    """
-    It calculates the fitness value of each individual in the population
-
-    Parameters
-    ----------
-    objf : function
-        The objective function selected
-    population : list
-        The list of individuals
-    popSize: int
-        Number of chrmosomes in a population
-    lb: list
-        lower bound limit list
-    ub: list
-        Upper bound limit list
-
-    Returns
-    -------
-    list
-        scores: fitness values of all individuals in the population
-    """
-
-    # Step 1: Initialize an array to store fitness values, with each set to infinity initially
-    scores = np.full(popSize, np.inf)
-
-    # Step 2: Loop through each individual in the population
-    for i in range(0, popSize):
-        # Step 3: Ensure that each individual is within the defined bounds of the search space
-        population[i] = np.clip(population[i], lb, ub)
-
-        # Step 4: Calculate the fitness value (objective function) for each individual
-        scores[i] = objf(population[i, :])
+    for i in range(popSize):
+        scores[i] = float(objf(population[i]))
 
     return scores
 
 
 def sortPopulation(population, scores):
-    """
-    This is used to sort the population according to the fitness values of the individuals
-
-    Parameters
-    ----------
-    population : list
-        The list of individuals
-    scores : list
-        The list of fitness values for each individual
-
-    Returns
-    -------
-    list
-        population: The new sorted list of individuals
-    list
-        scores: The new sorted list of fitness values of the individuals
-    """
-
-    # Step 1: Sort the scores array and get the indices of the sorted elements
-    sortedIndices = scores.argsort() # argsort() returns the indices that would sort the array
-    # Step 2: Use the sorted indices to reorder both the population and scores
-    population = population[sortedIndices] # Sort the population based on the indices
-    scores = scores[sortedIndices] # Sort the scores based on the indices
-
-    # Step 3: Return the sorted population and scores
-    return population, scores
+    """Sort population and scores in ascending fitness order."""
+    sortedIndices = np.argsort(scores)
+    return population[sortedIndices], scores[sortedIndices]
 
 
-def GA(objf, lb, ub, dim, popSize, iters):
+def GA(objf, lb, ub, dim, popSize, iters, verbose=True):
+    """Genetic Algorithm (GA) optimizer."""
+    if dim < 1 or popSize < 1 or iters < 1:
+        raise ValueError("dim, PopSize, and iters must be positive")
 
-    """
-    This is the main method which implements GA
+    cp = 1.0  # Crossover probability
+    mp = 0.01  # Mutation probability
+    keep = 2  # Elitism parameter
+    effective_keep = min(keep, popSize)
 
-    Parameters
-    ----------
-    objf : function
-        The objective function selected
-    lb: list
-        lower bound limit list
-    ub: list
-        Upper bound limit list
-    dim: int
-        The dimension of the indivisual
-    popSize: int
-        Number of chrmosomes in a population
-    iters: int
-        Number of iterations / generations of GA
+    lb = _as_bounds(lb, dim, "lb")
+    ub = _as_bounds(ub, dim, "ub")
+    if np.any(lb > ub):
+        raise ValueError("lb must be less than or equal to ub")
 
-    Returns
-    -------
-    obj
-        s: The solution obtained from running the algorithm
-    """
+    s = solution()
 
-    cp = 1  # Crossover probability: Probability of two parents crossing over
-    mp = 0.01  # Mutation probability: Probability of an individual mutating
-    keep = 2  # Elitism parameter: The number of top individuals to carry over to the next generation
+    # Initialize population vectorized within bounds
+    ga = np.random.uniform(0.0, 1.0, (popSize, dim)) * (ub - lb) + lb
+    np.clip(ga, lb, ub, out=ga)
 
-    s = solution()  # Initialize a solution object to store results
+    bestIndividual = ga[0].copy()
+    bestScore = float("inf")
 
-    # Ensure lower and upper bounds are lists
-    if not isinstance(lb, list):
-        lb = [lb] * dim
-    if not isinstance(ub, list):
-        ub = [ub] * dim
+    scores = np.random.uniform(0.0, 1.0, popSize)
+    convergence_curve = np.zeros(iters, dtype=float)
 
-    # Initialize variables for tracking the best individual and score
-    bestIndividual = np.zeros(dim)  # Initialize an array to store the best individual (solution) in the population. Set it initially to zeros.
-    bestScore = float("inf")  # Initialize the best score (fitness value) to infinity, as we are looking for the minimum fitness score.
+    if verbose:
+        print('GA is optimizing  "' + objf.__name__ + '"')
 
-    # Create a population matrix where each row is an individual, and each column represents a dimension of the individual.
-    ga = np.zeros((popSize, dim))  # Initialize the population matrix with zero values. It has `popSize` rows and `dim` columns.
-
-    # Generate an initial set of fitness values for each individual in the population
-    scores = np.random.uniform(0.0, 1.0, popSize)  # Create a random array of fitness scores, each between 0 and 1, for the population.
-
-    # Initialize a list to track the convergence curve (best fitness over iterations)
-    convergence_curve = np.zeros(iters)
-
-    # For each dimension in the individual, populate it with random values within the specified bounds (lower and upper bounds).
-    for i in range(dim):  
-        # For each dimension `i`, assign random values to the population for that dimension.
-        # The random values are scaled to the range defined by the lower bound `lb[i]` and upper bound `ub[i]`.
-        ga[:, i] = np.random.uniform(0, 1, popSize) * (ub[i] - lb[i]) + lb[i]
-        # This scales the random values (between 0 and 1) by `(ub[i] - lb[i])` to match the range and then shifts them by `lb[i]` to fit within the bounds.
-
-
-    print('GA is optimizing  "' + objf.__name__ + '"')
-
-    # Start the timer to track the execution time of the GA
     timerStart = time.time()
-    s.startTime = time.strftime("%Y-%m-%d-%H-%M-%S")  # Record start time
+    s.startTime = time.strftime("%Y-%m-%d-%H-%M-%S")
 
-    # Main GA loop: Iterate through generations
     for l in range(iters):
-        # Crossover: Create offspring by crossing over pairs of parents
-        ga = crossoverPopulaton(ga, scores, popSize, cp, keep)
-
-        # Mutation: Mutate individuals in the population with a given probability
-        mutatePopulaton(ga, popSize, mp, keep, lb, ub)
-
-        # Remove duplicate individuals and replace them with random ones if needed
+        ga = crossoverPopulaton(ga, scores, popSize, cp, effective_keep)
+        mutatePopulaton(ga, popSize, mp, effective_keep, lb, ub)
         ga = clearDups(ga, lb, ub)
-
-        # Calculate the fitness scores of the new population
         scores = calculateCost(objf, ga, popSize, lb, ub)
-
-        # Sort the population from best to worst based on fitness scores
         ga, scores = sortPopulation(ga, scores)
 
-        # Record the best individual from the sorted population
-        bestIndividual = ga[0]
+        if scores[0] < bestScore:
+            bestScore = float(scores[0])
+            bestIndividual = ga[0].copy()
 
-        # Update the best score (minimum fitness value)
-        bestScore = min(scores)
-
-        # Track the best score at this iteration for convergence
         convergence_curve[l] = bestScore
 
-        # Print the progress every iteration
-        if l % 1 == 0:
-            print(f"At iteration {l + 1} the best fitness is {bestScore}")
+        if verbose:
+            print("At iteration {} the best fitness is {}".format(l + 1, bestScore))
 
-    # End the timer and calculate execution time
-    timerEnd = time.time()  # Capture the end time
-    s.endTime = time.strftime("%Y-%m-%d-%H-%M-%S")  # Record the end time in a specific format (Year-Month-Day-Hour-Minute-Second)
-    s.executionTime = timerEnd - timerStart  # Calculate the total execution time (end time - start time)
+    timerEnd = time.time()
+    s.endTime = time.strftime("%Y-%m-%d-%H-%M-%S")
+    s.executionTime = timerEnd - timerStart
 
-    s.bestIndividual = bestIndividual  # Store the best individual (solution) found during the optimization process
-    s.convergence = convergence_curve  # Store the convergence curve (best scores for each iteration)
-    s.best_score = bestScore
-    s.optimizer = "GA"  # Store the name of the optimization algorithm used (Genetic Algorithm in this case)
-    s.objfname = objf.__name__  # Store the name of the objective function being optimized
+    s.convergence = convergence_curve
+    s.optimizer = "GA"
+    s.objfname = objf.__name__
+    s.bestIndividual = bestIndividual.copy()
+    s.best_score = float(bestScore)
+    s.best = s.best_score
+    s.lb = lb.copy()
+    s.ub = ub.copy()
+    s.dim = int(dim)
+    s.popnum = int(popSize)
+    s.maxiers = int(iters)
 
     return s

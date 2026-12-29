@@ -1,146 +1,167 @@
 # -*- coding: utf-8 -*-
-"""
-Created on Mon May 16 00:27:50 2016
+"""Grey Wolf Optimizer (GWO).
 
-@author: Hossam Faris
+Reference:
+    S. Mirjalili, S. M. Mirjalili, and A. Lewis, "Grey Wolf Optimizer",
+    Advances in Engineering Software, vol. 69, pp. 46-61, 2014.
 """
 
-import random
-import numpy
-import math
-from EvoloPy.solution import solution
 import time
 
+import numpy as np
 
-def GWO(objf, lb, ub, dim, SearchAgents_no, Max_iter):
+from EvoloPy.solution import solution
 
-    # Max_iter=1000
-    # lb=-100
-    # ub=100
-    # dim=30
-    # SearchAgents_no=5
 
-    # initialize alpha, beta, and delta_pos
-    Alpha_pos = numpy.zeros(dim)
+def _as_bounds(bound, dim, name):
+    if np.isscalar(bound):
+        values = np.full(dim, float(bound), dtype=float)
+    else:
+        values = np.asarray(bound, dtype=float).reshape(-1)
+        if values.size == 1:
+            values = np.full(dim, float(values.item()), dtype=float)
+    if values.size != dim:
+        raise ValueError(
+            "{} must be a scalar or a sequence of length dim".format(name)
+        )
+    return values
+
+
+def GWO(objf, lb, ub, dim, PopSize, iters, verbose=True):
+    dim = int(dim)
+    SearchAgents_no = int(PopSize)
+    Max_iter = int(iters)
+    if dim < 1 or SearchAgents_no < 1 or Max_iter < 1:
+        raise ValueError("dim, PopSize, and iters must be positive")
+
+    lb = _as_bounds(lb, dim, "lb")
+    ub = _as_bounds(ub, dim, "ub")
+    if np.any(lb > ub):
+        raise ValueError("lb must be less than or equal to ub")
+
+    Positions = (
+        np.random.uniform(0.0, 1.0, (SearchAgents_no, dim)) * (ub - lb) + lb
+    )
+    np.clip(Positions, lb, ub, out=Positions)
+
+    # Initialize alpha, beta, and delta from a clipped in-bounds candidate.
+    Alpha_pos = Positions[0].copy()
     Alpha_score = float("inf")
 
-    Beta_pos = numpy.zeros(dim)
+    Beta_pos = Positions[0].copy()
     Beta_score = float("inf")
 
-    Delta_pos = numpy.zeros(dim)
+    Delta_pos = Positions[0].copy()
     Delta_score = float("inf")
 
-    if not isinstance(lb, list):
-        lb = [lb] * dim
-    if not isinstance(ub, list):
-        ub = [ub] * dim
+    shape = (SearchAgents_no, dim)
+    A = np.empty(shape, dtype=float)
+    C = np.empty(shape, dtype=float)
+    D = np.empty(shape, dtype=float)
+    X_sum = np.empty(shape, dtype=float)
 
-    # Initialize the positions of search agents
-    Positions = numpy.zeros((SearchAgents_no, dim))
-    for i in range(dim):
-        Positions[:, i] = (
-            numpy.random.uniform(0, 1, SearchAgents_no) * (ub[i] - lb[i]) + lb[i]
-        )
-
-    Convergence_curve = numpy.zeros(Max_iter)
+    Convergence_curve = np.zeros(Max_iter, dtype=float)
     s = solution()
 
-    # Loop counter
-    print('GWO is optimizing  "' + objf.__name__ + '"')
+    if verbose:
+        print('GWO is optimizing  "' + objf.__name__ + '"')
 
-    timerStart = time.time()
+    timer_start = time.time()
     s.startTime = time.strftime("%Y-%m-%d-%H-%M-%S")
-    # Main loop
-    for l in range(0, Max_iter):
-        for i in range(0, SearchAgents_no):
 
-            # Return back the search agents that go beyond the boundaries of the search space
-            for j in range(dim):
-                Positions[i, j] = numpy.clip(Positions[i, j], lb[j], ub[j])
+    for l in range(Max_iter):
+        np.clip(Positions, lb, ub, out=Positions)
 
-            # Calculate objective function for each search agent
-            fitness = objf(Positions[i, :])
+        for i in range(SearchAgents_no):
+            fitness = float(objf(Positions[i]))
 
-            # Update Alpha, Beta, and Delta
             if fitness < Alpha_score:
-                Delta_score = Beta_score  # Update delte
+                Delta_score = Beta_score
                 Delta_pos = Beta_pos.copy()
-                Beta_score = Alpha_score  # Update beta
+                Beta_score = Alpha_score
                 Beta_pos = Alpha_pos.copy()
                 Alpha_score = fitness
-                # Update alpha
-                Alpha_pos = Positions[i, :].copy()
-
-            if fitness > Alpha_score and fitness < Beta_score:
-                Delta_score = Beta_score  # Update delte
+                Alpha_pos = Positions[i].copy()
+            elif fitness > Alpha_score and fitness < Beta_score:
+                Delta_score = Beta_score
                 Delta_pos = Beta_pos.copy()
-                Beta_score = fitness  # Update beta
-                Beta_pos = Positions[i, :].copy()
+                Beta_score = fitness
+                Beta_pos = Positions[i].copy()
+            elif (
+                fitness > Alpha_score
+                and fitness > Beta_score
+                and fitness < Delta_score
+            ):
+                Delta_score = fitness
+                Delta_pos = Positions[i].copy()
 
-            if fitness > Alpha_score and fitness > Beta_score and fitness < Delta_score:
-                Delta_score = fitness  # Update delta
-                Delta_pos = Positions[i, :].copy()
+        # a decreases linearly from 2 to 0
+        a = 2.0 - l * (2.0 / Max_iter)
+        two_a = 2.0 * a
 
-        a = 2 - l * ((2) / Max_iter)
-        # a decreases linearly fron 2 to 0
+        # Vectorized Eqs. (3.3)-(3.7) for Alpha, Beta, and Delta contributions
+        r1 = np.random.random(shape)
+        r2 = np.random.random(shape)
+        np.multiply(r1, two_a, out=A)
+        A -= a
+        np.multiply(r2, 2.0, out=C)
+        np.multiply(C, Alpha_pos, out=D)
+        D -= Positions
+        np.abs(D, out=D)
+        np.multiply(A, D, out=D)
+        np.subtract(Alpha_pos, D, out=X_sum)
 
-        # Update the Position of search agents including omegas
-        for i in range(0, SearchAgents_no):
-            for j in range(0, dim):
+        r1 = np.random.random(shape)
+        r2 = np.random.random(shape)
+        np.multiply(r1, two_a, out=A)
+        A -= a
+        np.multiply(r2, 2.0, out=C)
+        np.multiply(C, Beta_pos, out=D)
+        D -= Positions
+        np.abs(D, out=D)
+        np.multiply(A, D, out=D)
+        np.subtract(Beta_pos, D, out=D)
+        X_sum += D
 
-                r1 = random.random()  # r1 is a random number in [0,1]
-                r2 = random.random()  # r2 is a random number in [0,1]
+        r1 = np.random.random(shape)
+        r2 = np.random.random(shape)
+        np.multiply(r1, two_a, out=A)
+        A -= a
+        np.multiply(r2, 2.0, out=C)
+        np.multiply(C, Delta_pos, out=D)
+        D -= Positions
+        np.abs(D, out=D)
+        np.multiply(A, D, out=D)
+        np.subtract(Delta_pos, D, out=D)
+        X_sum += D
 
-                A1 = 2 * a * r1 - a
-                # Equation (3.3)
-                C1 = 2 * r2
-                # Equation (3.4)
-
-                D_alpha = abs(C1 * Alpha_pos[j] - Positions[i, j])
-                # Equation (3.5)-part 1
-                X1 = Alpha_pos[j] - A1 * D_alpha
-                # Equation (3.6)-part 1
-
-                r1 = random.random()
-                r2 = random.random()
-
-                A2 = 2 * a * r1 - a
-                # Equation (3.3)
-                C2 = 2 * r2
-                # Equation (3.4)
-
-                D_beta = abs(C2 * Beta_pos[j] - Positions[i, j])
-                # Equation (3.5)-part 2
-                X2 = Beta_pos[j] - A2 * D_beta
-                # Equation (3.6)-part 2
-
-                r1 = random.random()
-                r2 = random.random()
-
-                A3 = 2 * a * r1 - a
-                # Equation (3.3)
-                C3 = 2 * r2
-                # Equation (3.4)
-
-                D_delta = abs(C3 * Delta_pos[j] - Positions[i, j])
-                # Equation (3.5)-part 3
-                X3 = Delta_pos[j] - A3 * D_delta
-                # Equation (3.5)-part 3
-
-                Positions[i, j] = (X1 + X2 + X3) / 3  # Equation (3.7)
+        np.multiply(X_sum, 1.0 / 3.0, out=Positions)
 
         Convergence_curve[l] = Alpha_score
 
-        if l % 1 == 0:
-            print(["At iteration " + str(l) + " the best fitness is " + str(Alpha_score)])
+        if verbose:
+            print(
+                [
+                    "At iteration "
+                    + str(l)
+                    + " the best fitness is "
+                    + str(Alpha_score)
+                ]
+            )
 
-    timerEnd = time.time()
+    timer_end = time.time()
     s.endTime = time.strftime("%Y-%m-%d-%H-%M-%S")
-    s.executionTime = timerEnd - timerStart
+    s.executionTime = timer_end - timer_start
     s.convergence = Convergence_curve
     s.optimizer = "GWO"
-    s.bestIndividual = Alpha_pos
-    s.best_score = Alpha_score
     s.objfname = objf.__name__
+    s.bestIndividual = Alpha_pos.copy()
+    s.best_score = float(Alpha_score)
+    s.best = s.best_score
+    s.lb = lb.copy()
+    s.ub = ub.copy()
+    s.dim = dim
+    s.popnum = SearchAgents_no
+    s.maxiers = Max_iter
 
     return s

@@ -1,83 +1,85 @@
-""" Sine Cosine OPtimization Algorithm """
+# -*- coding: utf-8 -*-
+"""Sine Cosine Algorithm (SCA).
 
-import random
-import numpy
-import math
-from EvoloPy.solution import solution
+Reference:
+    S. Mirjalili, "SCA: A Sine Cosine Algorithm for solving optimization
+    problems," Knowledge-Based Systems, vol. 96, pp. 120-133, 2016.
+"""
 import time
 
+import numpy as np
 
-def SCA(objf, lb, ub, dim, SearchAgents_no, Max_iter):
+from EvoloPy.solution import solution
 
-    # destination_pos
-    Dest_pos = numpy.zeros(dim)
-    Dest_score = float("inf")
 
-    if not isinstance(lb, list):
-        lb = [lb] * dim
-    if not isinstance(ub, list):
-        ub = [ub] * dim
-
-    # Initialize the positions of search agents
-    Positions = numpy.zeros((SearchAgents_no, dim))
-    for i in range(dim):
-        Positions[:, i] = (
-            numpy.random.uniform(0, 1, SearchAgents_no) * (ub[i] - lb[i]) + lb[i]
+def _as_bounds(bound, dim, name):
+    if isinstance(bound, np.ndarray) and bound.dtype == np.float64 and bound.ndim == 1 and bound.size == dim:
+        return bound
+    if np.isscalar(bound):
+        values = np.full(dim, float(bound), dtype=float)
+    else:
+        values = np.asarray(bound, dtype=float).reshape(-1)
+        if values.size == 1:
+            values = np.full(dim, values.item(), dtype=float)
+    if values.size != dim:
+        raise ValueError(
+            "{} must be a scalar or a sequence of length dim".format(name)
         )
+    return values
 
-    Convergence_curve = numpy.zeros(Max_iter)
+
+def SCA(objf, lb, ub, dim, SearchAgents_no, Max_iter, verbose=True):
+    """Sine Cosine Algorithm (SCA) optimizer."""
+    if dim < 1 or SearchAgents_no < 1 or Max_iter < 1:
+        raise ValueError("dim, PopSize, and iters must be positive")
+
+    lb = _as_bounds(lb, dim, "lb")
+    ub = _as_bounds(ub, dim, "ub")
+    if np.any(lb > ub):
+        raise ValueError("lb must be less than or equal to ub")
+
+    # Initialize positions vectorized within bounds
+    Positions = np.random.uniform(0.0, 1.0, (SearchAgents_no, dim)) * (ub - lb) + lb
+    np.clip(Positions, lb, ub, out=Positions)
+
+    Dest_pos = Positions[0].copy()
+    Dest_score = float("inf")
+    Convergence_curve = np.zeros(Max_iter, dtype=float)
+
     s = solution()
 
-    # Loop counter
-    print('SCA is optimizing  "' + objf.__name__ + '"')
+    if verbose:
+        print('SCA is optimizing  "' + objf.__name__ + '"')
 
     timerStart = time.time()
     s.startTime = time.strftime("%Y-%m-%d-%H-%M-%S")
 
-    # Main loop
-    for l in range(0, Max_iter):
-        for i in range(0, SearchAgents_no):
+    a = 2.0
+    two_pi = 2.0 * np.pi
+    r1_step = a / Max_iter
 
-            # Return back the search agents that go beyond the boundaries of the search space
-            for j in range(dim):
-                Positions[i, j] = numpy.clip(Positions[i, j], lb[j], ub[j])
+    for l in range(Max_iter):
+        np.clip(Positions, lb, ub, out=Positions)
 
-            # Calculate objective function for each search agent
-            fitness = objf(Positions[i, :])
-
+        for i in range(SearchAgents_no):
+            fitness = float(objf(Positions[i]))
             if fitness < Dest_score:
-                Dest_score = fitness  # Update Dest_Score
-                Dest_pos = Positions[i, :].copy()
+                Dest_score = fitness
+                Dest_pos = Positions[i].copy()
 
         # Eq. (3.4)
-        a = 2
-        Max_iteration = Max_iter
-        r1 = a - l * ((a) / Max_iteration)  # r1 decreases linearly from a to 0
+        r1 = a - l * r1_step
 
-        # Update the Position of search agents
-        for i in range(0, SearchAgents_no):
-            for j in range(0, dim):
-
-                # Update r2, r3, and r4 for Eq. (3.3)
-                r2 = (2 * numpy.pi) * random.random()
-                r3 = 2 * random.random()
-                r4 = random.random()
-
-                # Eq. (3.3)
-                if r4 < (0.5):
-                    # Eq. (3.1)
-                    Positions[i, j] = Positions[i, j] + (
-                        r1 * numpy.sin(r2) * abs(r3 * Dest_pos[j] - Positions[i, j])
-                    )
-                else:
-                    # Eq. (3.2)
-                    Positions[i, j] = Positions[i, j] + (
-                        r1 * numpy.cos(r2) * abs(r3 * Dest_pos[j] - Positions[i, j])
-                    )
+        # Vectorized Eq. (3.1)-(3.3)
+        r2 = two_pi * np.random.random((SearchAgents_no, dim))
+        r3 = 2.0 * np.random.random((SearchAgents_no, dim))
+        r4 = np.random.random((SearchAgents_no, dim))
+        trig = np.where(r4 < 0.5, np.sin(r2), np.cos(r2))
+        Positions += r1 * trig * np.abs(r3 * Dest_pos - Positions)
 
         Convergence_curve[l] = Dest_score
 
-        if l % 1 == 0:
+        if verbose:
             print(
                 ["At iteration " + str(l) + " the best fitness is " + str(Dest_score)]
             )
@@ -87,8 +89,14 @@ def SCA(objf, lb, ub, dim, SearchAgents_no, Max_iter):
     s.executionTime = timerEnd - timerStart
     s.convergence = Convergence_curve
     s.optimizer = "SCA"
-    s.bestIndividual = Dest_pos
-    s.best_score = Dest_score
     s.objfname = objf.__name__
+    s.bestIndividual = Dest_pos.copy()
+    s.best_score = float(Dest_score)
+    s.best = s.best_score
+    s.lb = lb.copy()
+    s.ub = ub.copy()
+    s.dim = int(dim)
+    s.popnum = int(SearchAgents_no)
+    s.maxiers = int(Max_iter)
 
     return s

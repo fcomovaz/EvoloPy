@@ -50,10 +50,20 @@ def CBO(objf, lb, ub, dim, PopSize, iters, verbose=True):
     best_score = float("inf")
 
     span = ub - lb
-    U = np.random.uniform(0.0, 1.0, (PopSize, dim))
+    dim_int = int(dim)
+    pop_int = int(PopSize)
+    iters_int = int(iters)
+    U = np.random.uniform(0.0, 1.0, (pop_int, dim_int))
     # Start from a clipped, in-bounds candidate. This keeps bestIndividual
     # valid even if every objective evaluation returns inf or nan.
     best_pos = np.clip(lb + U[0] * span, lb, ub).copy()
+
+    # Pre-allocated work buffers
+    X = np.empty((pop_int, dim_int), dtype=float)
+    fitness = np.empty(pop_int, dtype=float)
+    diff = np.empty((pop_int, dim_int), dtype=float)
+    aniso = np.empty((pop_int, dim_int), dtype=float)
+    noise = np.empty((pop_int, dim_int), dtype=float)
 
     if verbose:
         print('CBO is optimizing  "' + objf.__name__ + '"')
@@ -62,9 +72,10 @@ def CBO(objf, lb, ub, dim, PopSize, iters, verbose=True):
     s.startTime = time.strftime("%Y-%m-%d-%H-%M-%S")
 
     sqrt_dt = math.sqrt(dt)
-    denom_t = float(max(1, iters - 1))
+    lam_dt = lam * dt
+    denom_t = float(max(1, iters_int - 1))
 
-    for t in range(iters):
+    for t in range(iters_int):
         frac = float(t) / denom_t
         alpha = alpha_start + frac * (alpha_end - alpha_start)
         sigma = sigma_start + frac * (sigma_end - sigma_start)
@@ -72,42 +83,54 @@ def CBO(objf, lb, ub, dim, PopSize, iters, verbose=True):
             noise_floor_end - noise_floor_start
         )
 
-        U = np.clip(U, 0.0, 1.0)
-        X = np.clip(lb + U * span, lb, ub)
+        np.clip(U, 0.0, 1.0, out=U)
+        np.multiply(U, span, out=X)
+        np.add(X, lb, out=X)
+        np.clip(X, lb, ub, out=X)
 
-        fitness = np.empty(PopSize, dtype=float)
-        for i in range(PopSize):
+        for i in range(pop_int):
             fit = float(objf(X[i]))
             fitness[i] = fit
-            if np.isfinite(fit) and fit < best_score:
+            if math.isfinite(fit) and fit < best_score:
                 best_score = fit
                 best_pos = X[i].copy()
 
-        finite_idx = np.where(np.isfinite(fitness))[0]
-        if finite_idx.size > 0:
-            f_fin = fitness[finite_idx]
+        finite_mask = np.isfinite(fitness)
+        n_fin = int(np.count_nonzero(finite_mask))
+        if n_fin > 0:
+            if n_fin == pop_int:
+                f_fin = fitness
+                u_fin = U
+            else:
+                finite_idx = np.flatnonzero(finite_mask)
+                f_fin = fitness[finite_idx]
+                u_fin = U[finite_idx]
+
             f_min = float(np.min(f_fin))
             f_scale = float(np.std(f_fin))
 
             if f_scale <= 1e-12:
-                w = np.full(
-                    finite_idx.size, 1.0 / float(finite_idx.size), dtype=float
-                )
+                v_alpha = np.mean(u_fin, axis=0)
             else:
-                log_w = -alpha * (f_fin - f_min) / f_scale
-                log_w = log_w - float(np.max(log_w))
+                log_w = (-alpha / f_scale) * (f_fin - f_min)
+                log_w -= float(np.max(log_w))
                 w = np.exp(log_w)
-                w = w / float(np.sum(w))
+                w /= float(np.sum(w))
+                v_alpha = w @ u_fin
 
-            v_alpha = np.sum(w[:, np.newaxis] * U[finite_idx], axis=0)
-            diff = U - v_alpha
-            aniso = np.maximum(np.abs(diff), noise_floor)
-            noise = np.random.standard_normal((PopSize, dim))
-            U = np.clip(
-                U - lam * dt * diff + sigma * sqrt_dt * aniso * noise,
-                0.0,
-                1.0,
+            np.subtract(U, v_alpha, out=diff)
+            np.abs(diff, out=aniso)
+            np.maximum(aniso, noise_floor, out=aniso)
+            np.multiply(
+                np.random.standard_normal((pop_int, dim_int)),
+                sigma * sqrt_dt,
+                out=noise,
             )
+            np.multiply(noise, aniso, out=noise)
+            diff *= lam_dt
+            U -= diff
+            U += noise
+            np.clip(U, 0.0, 1.0, out=U)
 
         convergence[t] = best_score
         if verbose:
@@ -131,7 +154,7 @@ def CBO(objf, lb, ub, dim, PopSize, iters, verbose=True):
     s.best = s.best_score
     s.lb = lb.copy()
     s.ub = ub.copy()
-    s.dim = int(dim)
-    s.popnum = int(PopSize)
-    s.maxiers = int(iters)
+    s.dim = dim_int
+    s.popnum = pop_int
+    s.maxiers = iters_int
     return s

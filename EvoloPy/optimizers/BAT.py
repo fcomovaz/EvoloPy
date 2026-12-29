@@ -1,102 +1,120 @@
 # -*- coding: utf-8 -*-
-"""
-Created on Thu May 26 02:00:55 2016
+"""Bat Algorithm (BAT).
 
-@author: hossam
+Reference:
+    X.-S. Yang, "A New Metaheuristic Bat-Inspired Algorithm,"
+    Nature Inspired Cooperative Strategies for Optimization (NICSO), 2010.
 """
-import math
-import numpy as np
-import random
 import time
+
+import numpy as np
+
 from EvoloPy.solution import solution
 
 
-def BAT(objf, lb, ub, dim, N, Max_iteration):
+def _as_bounds(bound, dim, name):
+    if isinstance(bound, np.ndarray) and bound.dtype == np.float64 and bound.ndim == 1 and bound.size == dim:
+        return bound
+    if np.isscalar(bound):
+        values = np.full(dim, float(bound), dtype=float)
+    else:
+        values = np.asarray(bound, dtype=float).reshape(-1)
+        if values.size == 1:
+            values = np.full(dim, values.item(), dtype=float)
+    if values.size != dim:
+        raise ValueError(
+            "{} must be a scalar or a sequence of length dim".format(name)
+        )
+    return values
+
+
+def BAT(objf, lb, ub, dim, N, Max_iteration, verbose=True):
+    """Bat Algorithm (BAT) optimizer."""
+    if dim < 1 or N < 1 or Max_iteration < 1:
+        raise ValueError("dim, PopSize, and iters must be positive")
 
     n = N
-    # Population size
+    d = dim
+    N_gen = Max_iteration
 
-    if not isinstance(lb, list):
-        lb = [lb] * dim
-    if not isinstance(ub, list):
-        ub = [ub] * dim
-    N_gen = Max_iteration  # Number of generations
+    lb = _as_bounds(lb, dim, "lb")
+    ub = _as_bounds(ub, dim, "ub")
+    if np.any(lb > ub):
+        raise ValueError("lb must be less than or equal to ub")
 
-    A = 0.5
-    # Loudness  (constant or decreasing)
-    r = 0.5
-    # Pulse rate (constant or decreasing)
+    A = 0.5  # Loudness
+    r = 0.5  # Pulse rate
+    Qmin = 0.0  # Frequency minimum
+    Qmax = 2.0  # Frequency maximum
 
-    Qmin = 0  # Frequency minimum
-    Qmax = 2  # Frequency maximum
+    # Pre-allocated arrays
+    Q = np.empty(n, dtype=float)
+    v = np.zeros((n, d), dtype=float)
+    S = np.empty((n, d), dtype=float)
+    Fitness = np.empty(n, dtype=float)
+    tmp_vec = np.empty(d, dtype=float)
+    Convergence_curve = np.zeros(N_gen, dtype=float)
 
-    d = dim  # Number of dimensions
+    # Initialize population vectorized within bounds
+    Sol = np.random.uniform(0.0, 1.0, (n, d)) * (ub - lb) + lb
+    np.clip(Sol, lb, ub, out=Sol)
 
-    # Initializing arrays
-    Q = np.zeros(n)  # Frequency
-    v = np.zeros((n, d))  # Velocities
-    Convergence_curve = np.zeros(N_gen)
-
-    # Initialize the population/solutions
-    Sol = np.zeros((n, d))
-    for i in range(dim):
-        Sol[:, i] = np.random.rand(n) * (ub[i] - lb[i]) + lb[i]
-
-    S = np.zeros((n, d))
-    S = np.copy(Sol)
-    Fitness = np.zeros(n)
-
-    # initialize solution for the final results
     s = solution()
-    print('BAT is optimizing  "' + objf.__name__ + '"')
+    if verbose:
+        print('BAT is optimizing  "' + objf.__name__ + '"')
 
-    # Initialize timer for the experiment
     timerStart = time.time()
     s.startTime = time.strftime("%Y-%m-%d-%H-%M-%S")
 
     # Evaluate initial random solutions
-    for i in range(0, n):
-        Fitness[i] = objf(Sol[i, :])
+    for i in range(n):
+        Fitness[i] = float(objf(Sol[i]))
 
-    # Find the initial best solution and minimum fitness
-    I = np.argmin(Fitness)
-    best = Sol[I, :]
-    fmin = min(Fitness)
+    best = Sol[0].copy()
+    fmin = float("inf")
+    I = int(np.argmin(Fitness))
+    if Fitness[I] < fmin:
+        best = Sol[I].copy()
+        fmin = float(Fitness[I])
 
     # Main loop
-    for t in range(0, N_gen):
+    for t in range(N_gen):
+        Q = Qmin + (Qmin - Qmax) * np.random.random(n)
+        u_pulse = np.random.random(n)
+        u_accept = np.random.random(n)
+        pulse_mask = u_pulse > r
+        n_pulse = int(np.sum(pulse_mask))
+        if n_pulse > 0:
+            pulse_noise = 0.001 * np.random.standard_normal((n_pulse, d))
+            pulse_idx = 0
 
-        # Loop over all bats(solutions)
-        for i in range(0, n):
-            Q[i] = Qmin + (Qmin - Qmax) * random.random()
-            v[i, :] = v[i, :] + (Sol[i, :] - best) * Q[i]
-            S[i, :] = Sol[i, :] + v[i, :]
+        for i in range(n):
+            np.subtract(Sol[i], best, out=tmp_vec)
+            tmp_vec *= Q[i]
+            v[i] += tmp_vec
+            np.add(Sol[i], v[i], out=S[i])
 
-            # Check boundaries
-            for j in range(d):
-                Sol[i, j] = np.clip(Sol[i, j], lb[j], ub[j])
+            np.clip(Sol[i], lb, ub, out=Sol[i])
 
-            # Pulse rate
-            if random.random() > r:
-                S[i, :] = best + 0.001 * np.random.randn(d)
+            if pulse_mask[i]:
+                np.add(best, pulse_noise[pulse_idx], out=S[i])
+                pulse_idx += 1
 
-            # Evaluate new solutions
-            Fnew = objf(S[i, :])
+            np.clip(S[i], lb, ub, out=S[i])
 
-            # Update if the solution improves
-            if (Fnew <= Fitness[i]) and (random.random() < A):
-                Sol[i, :] = np.copy(S[i, :])
+            Fnew = float(objf(S[i]))
+
+            if (Fnew <= Fitness[i]) and (u_accept[i] < A):
+                np.copyto(Sol[i], S[i])
                 Fitness[i] = Fnew
 
-            # Update the current best solution
             if Fnew <= fmin:
-                best = np.copy(S[i, :])
+                np.copyto(best, S[i])
                 fmin = Fnew
 
-        # update convergence curve
         Convergence_curve[t] = fmin
 
-        if t % 1 == 0:
+        if verbose:
             print(["At iteration " + str(t) + " the best fitness is " + str(fmin)])
 
     timerEnd = time.time()
@@ -104,8 +122,14 @@ def BAT(objf, lb, ub, dim, N, Max_iteration):
     s.executionTime = timerEnd - timerStart
     s.convergence = Convergence_curve
     s.optimizer = "BAT"
-    s.bestIndividual = best
-    s.best_score = fmin
     s.objfname = objf.__name__
+    s.bestIndividual = best.copy()
+    s.best_score = float(fmin)
+    s.best = s.best_score
+    s.lb = lb.copy()
+    s.ub = ub.copy()
+    s.dim = int(dim)
+    s.popnum = int(n)
+    s.maxiers = int(N_gen)
 
     return s

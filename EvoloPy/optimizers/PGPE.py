@@ -8,6 +8,7 @@ References:
     and Powerful Optimizer for Distribution-Based Policy Evolution", Parallel
     Problem Solving from Nature - PPSN XVI, pp. 515-527.
 """
+import math
 import time
 
 import numpy as np
@@ -61,6 +62,14 @@ def PGPE(objf, lb, ub, dim, PopSize, iters, verbose=True):
     best_pos = np.clip(lb + mu * span, lb, ub).copy()
 
     n_pairs = PopSize // 2
+    U = np.empty((PopSize, dim), dtype=float)
+    X = np.empty((PopSize, dim), dtype=float)
+    fitness = np.empty(PopSize, dtype=float)
+    rank_full = (
+        np.zeros(1, dtype=float)
+        if PopSize == 1
+        else np.linspace(0.5, -0.5, PopSize)
+    )
 
     if verbose:
         print('PGPE is optimizing  "' + objf.__name__ + '"')
@@ -71,61 +80,71 @@ def PGPE(objf, lb, ub, dim, PopSize, iters, verbose=True):
     for t in range(iters):
         if n_pairs > 0:
             eps = sigma * np.random.standard_normal((n_pairs, dim))
-            u_pos = np.clip(mu + eps, 0.0, 1.0)
-            u_neg = np.clip(mu - eps, 0.0, 1.0)
+            np.add(mu, eps, out=U[:n_pairs])
+            np.subtract(mu, eps, out=U[n_pairs:2 * n_pairs])
             if PopSize % 2 == 1:
-                U = np.vstack((u_pos, u_neg, mu.reshape(1, dim).copy()))
-            else:
-                U = np.vstack((u_pos, u_neg))
+                U[2 * n_pairs] = mu
+            np.clip(U, 0.0, 1.0, out=U)
         else:
-            U = mu.reshape(1, dim).copy()
+            U[0] = mu
 
-        fitness = np.empty(PopSize, dtype=float)
+        np.multiply(U, span, out=X)
+        X += lb
+        np.clip(X, lb, ub, out=X)
+
         for i in range(PopSize):
-            x_i = np.clip(lb + U[i] * span, lb, ub)
-            fit = float(objf(x_i))
+            fit = float(objf(X[i]))
             fitness[i] = fit
             if np.isfinite(fit) and fit < best_score:
                 best_score = fit
-                best_pos = x_i.copy()
+                best_pos = X[i].copy()
 
         # Centered rank-based fitness shaping (lower objective -> higher rank)
-        r_vec = np.full(PopSize, np.nan, dtype=float)
-        finite_idx = np.where(np.isfinite(fitness))[0]
-        n_fin = finite_idx.size
-        if n_fin == 1:
-            r_vec[finite_idx[0]] = 0.0
-        elif n_fin > 1:
-            order = finite_idx[np.argsort(fitness[finite_idx])]
-            r_vec[order] = np.linspace(0.5, -0.5, n_fin)
-
         if n_pairs > 0:
-            r_pos = r_vec[:n_pairs]
-            r_neg = r_vec[n_pairs:2 * n_pairs]
-            valid = np.isfinite(r_pos) & np.isfinite(r_neg)
-            if np.any(valid):
-                r_pos_v = r_pos[valid]
-                r_neg_v = r_neg[valid]
-                eps_v = eps[valid]
+            finite_mask = np.isfinite(fitness)
+            if np.all(finite_mask):
+                r_vec = np.empty(PopSize, dtype=float)
+                r_vec[np.argsort(fitness)] = rank_full
+                r_pos_v = r_vec[:n_pairs]
+                r_neg_v = r_vec[n_pairs:2 * n_pairs]
+                eps_v = eps
+                n_valid = n_pairs
+            else:
+                r_vec = np.full(PopSize, np.nan, dtype=float)
+                finite_idx = np.where(finite_mask)[0]
+                n_fin = finite_idx.size
+                if n_fin == 1:
+                    r_vec[finite_idx[0]] = 0.0
+                elif n_fin > 1:
+                    order = finite_idx[np.argsort(fitness[finite_idx])]
+                    r_vec[order] = np.linspace(0.5, -0.5, n_fin)
 
+                r_pos = r_vec[:n_pairs]
+                r_neg = r_vec[n_pairs:2 * n_pairs]
+                valid = np.isfinite(r_pos) & np.isfinite(r_neg)
+                n_valid = int(np.sum(valid))
+                if n_valid > 0:
+                    r_pos_v = r_pos[valid]
+                    r_neg_v = r_neg[valid]
+                    eps_v = eps[valid]
+
+            if n_valid > 0:
                 r_t = r_pos_v - r_neg_v
-                grad_mu = np.mean(0.5 * r_t[:, np.newaxis] * eps_v, axis=0)
+                grad_mu = (0.5 / n_valid) * (r_t @ eps_v)
 
                 r_s = 0.5 * (r_pos_v + r_neg_v)
-                b = float(np.mean(r_s))
+                r_s_centered = r_s - float(np.mean(r_s))
                 safe_sigma = np.maximum(sigma, sigma_min)
-                grad_sigma = np.mean(
-                    ((r_s - b)[:, np.newaxis])
-                    * ((eps_v ** 2 - sigma ** 2) / safe_sigma),
-                    axis=0,
+                grad_sigma = (r_s_centered @ (eps_v * eps_v)) / (
+                    n_valid * safe_sigma
                 )
 
                 # ClipUp update for distribution center mu
-                g_norm = float(np.linalg.norm(grad_mu))
+                g_norm = math.sqrt(float(np.dot(grad_mu, grad_mu)))
                 if np.isfinite(g_norm) and g_norm > 1e-12:
                     step = center_lr * (grad_mu / g_norm)
                     velocity = momentum * velocity + step
-                    v_norm = float(np.linalg.norm(velocity))
+                    v_norm = math.sqrt(float(np.dot(velocity, velocity)))
                     if v_norm > max_speed:
                         velocity = velocity * (max_speed / v_norm)
                     mu = np.clip(mu + velocity, 0.0, 1.0)

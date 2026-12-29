@@ -71,6 +71,7 @@ def CMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
     sigma_max = 10.0
     eigen_min = 1e-12
     eigen_max = 1e12
+    eigen_eval_interval = max(1, int(1.0 / (c_1 + c_mu) / d / 10.0))
 
     s = solution()
     convergence = np.zeros(iters, dtype=float)
@@ -82,11 +83,24 @@ def CMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
     # valid even if every objective evaluation returns inf or nan.
     best_pos = np.clip(lb + mean * span, lb, ub).copy()
 
-    p_sigma = np.zeros(dim)
-    p_c = np.zeros(dim)
-    C = np.eye(dim)
-    B = np.eye(dim)
-    D = np.ones(dim)
+    eye_d = np.eye(dim, dtype=float)
+    p_sigma = np.zeros(dim, dtype=float)
+    p_c = np.zeros(dim, dtype=float)
+    C = eye_d.copy()
+    B = eye_d.copy()
+    D = np.ones(dim, dtype=float)
+    BD_T = B.T.copy()
+    B_div_D = B.copy()
+    last_eigen_iter = -eigen_eval_interval
+
+    U_clipped = np.empty((lam, dim), dtype=float)
+    X = np.empty((lam, dim), dtype=float)
+    fitness = np.empty(lam, dtype=float)
+    one_minus_cs = 1.0 - c_sigma
+    sqrt_cs = math.sqrt(c_sigma * (2.0 - c_sigma))
+    one_minus_cc = 1.0 - c_c
+    sqrt_cc = math.sqrt(c_c * (2.0 - c_c))
+    h_thresh = (1.4 + 2.0 / (d + 1.0)) * chi_n
 
     if verbose:
         print('CMAES is optimizing  "' + objf.__name__ + '"')
@@ -96,11 +110,14 @@ def CMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
 
     for iteration in range(iters):
         Z = np.random.standard_normal((lam, dim))
-        Y = (Z * D) @ B.T
-        U_clipped = np.clip(mean + sigma * Y, 0.0, 1.0)
-        X = np.clip(lb + U_clipped * span, lb, ub)
+        Y = Z @ BD_T
+        np.multiply(Y, sigma, out=U_clipped)
+        U_clipped += mean
+        np.clip(U_clipped, 0.0, 1.0, out=U_clipped)
+        np.multiply(U_clipped, span, out=X)
+        X += lb
+        np.clip(X, lb, ub, out=X)
 
-        fitness = np.empty(lam, dtype=float)
         for i in range(lam):
             fit = float(objf(X[i]))
             fitness[i] = fit
@@ -121,37 +138,30 @@ def CMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
                 w = weights[:k] / np.sum(weights[:k])
                 mu_eff_cur = 1.0 / float(np.sum(w ** 2))
 
-            mean_old = mean.copy()
-            mean = np.clip(
-                np.sum(w[:, np.newaxis] * U_clipped[sel], axis=0), 0.0, 1.0
-            )
+            mean_old = mean
+            u_sel = U_clipped[sel]
+            mean = np.clip(w @ u_sel, 0.0, 1.0)
             step_sigma = max(sigma, sigma_min)
             y_w = (mean - mean_old) / step_sigma
-            invsqrt_y_w = B @ ((B.T @ y_w) / D)
+            invsqrt_y_w = B_div_D @ (B.T @ y_w)
 
+            sqrt_mu_eff = math.sqrt(mu_eff_cur)
             p_sigma = (
-                (1.0 - c_sigma) * p_sigma
-                + math.sqrt(c_sigma * (2.0 - c_sigma) * mu_eff_cur)
-                * invsqrt_y_w
+                one_minus_cs * p_sigma
+                + (sqrt_cs * sqrt_mu_eff) * invsqrt_y_w
             )
-            p_sigma_norm = float(np.linalg.norm(p_sigma))
+            p_sigma_norm = math.sqrt(float(np.dot(p_sigma, p_sigma)))
             denom_h = math.sqrt(
-                max(1e-16, 1.0 - (1.0 - c_sigma) ** (2 * (iteration + 1)))
+                max(1e-16, 1.0 - one_minus_cs ** (2 * (iteration + 1)))
             )
-            h_sigma = (
-                1.0
-                if (p_sigma_norm / denom_h) < (1.4 + 2.0 / (d + 1.0)) * chi_n
-                else 0.0
-            )
+            h_sigma = 1.0 if (p_sigma_norm / denom_h) < h_thresh else 0.0
             p_c = (
-                (1.0 - c_c) * p_c
-                + h_sigma
-                * math.sqrt(c_c * (2.0 - c_c) * mu_eff_cur)
-                * y_w
+                one_minus_cc * p_c
+                + (h_sigma * sqrt_cc * sqrt_mu_eff) * y_w
             )
             delta_h = (1.0 - h_sigma) * c_c * (2.0 - c_c)
 
-            Y_sel = (U_clipped[sel] - mean_old) / step_sigma
+            Y_sel = (u_sel - mean_old) / step_sigma
             rank_mu = (Y_sel * w[:, np.newaxis]).T @ Y_sel
             C = (
                 (1.0 - c_1 - c_mu + c_1 * delta_h) * C
@@ -159,30 +169,35 @@ def CMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
                 + c_mu * rank_mu
             )
 
-            exp_arg = float(
-                np.clip(
-                    (c_sigma / d_sigma) * (p_sigma_norm / chi_n - 1.0),
-                    -1.0,
-                    1.0,
-                )
-            )
-            sigma = float(
-                np.clip(sigma * math.exp(exp_arg), sigma_min, sigma_max)
-            )
+            exp_arg = (c_sigma / d_sigma) * (p_sigma_norm / chi_n - 1.0)
+            if exp_arg > 1.0:
+                exp_arg = 1.0
+            elif exp_arg < -1.0:
+                exp_arg = -1.0
+            sigma_val = sigma * math.exp(exp_arg)
+            if sigma_val < sigma_min:
+                sigma = sigma_min
+            elif sigma_val > sigma_max:
+                sigma = sigma_max
+            elif math.isfinite(sigma_val):
+                sigma = sigma_val
 
             C = 0.5 * (C + C.T)
             if not np.all(np.isfinite(C)):
-                C = np.eye(dim)
-                B = np.eye(dim)
-                D = np.ones(dim)
-                p_sigma = np.zeros(dim)
-                p_c = np.zeros(dim)
-            else:
+                C = eye_d.copy()
+                B = eye_d.copy()
+                D = np.ones(dim, dtype=float)
+                BD_T = B.T.copy()
+                B_div_D = B.copy()
+                p_sigma = np.zeros(dim, dtype=float)
+                p_c = np.zeros(dim, dtype=float)
+                last_eigen_iter = iteration
+            elif (iteration - last_eigen_iter) >= eigen_eval_interval:
                 eigvals = None
                 eigvecs = None
                 for jitter in (0.0, 1e-6, 1e-4):
                     try:
-                        C_try = C if jitter == 0.0 else C + jitter * np.eye(dim)
+                        C_try = C if jitter == 0.0 else C + jitter * eye_d
                         vals, vecs = np.linalg.eigh(C_try)
                         if np.all(np.isfinite(vals)) and np.all(
                             np.isfinite(vecs)
@@ -194,18 +209,34 @@ def CMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
                         continue
 
                 if eigvals is None:
-                    C = np.eye(dim)
-                    B = np.eye(dim)
-                    D = np.ones(dim)
-                    p_sigma = np.zeros(dim)
-                    p_c = np.zeros(dim)
+                    C = eye_d.copy()
+                    B = eye_d.copy()
+                    D = np.ones(dim, dtype=float)
+                    BD_T = B.T.copy()
+                    B_div_D = B.copy()
+                    p_sigma = np.zeros(dim, dtype=float)
+                    p_c = np.zeros(dim, dtype=float)
                 else:
-                    eigvals = np.clip(eigvals, eigen_min, eigen_max)
-                    eigvals = np.maximum(eigvals, np.max(eigvals) * 1e-14)
+                    raw_min = float(np.min(eigvals))
+                    raw_max = float(np.max(eigvals))
+                    if (
+                        raw_min < eigen_min
+                        or raw_max > eigen_max
+                        or raw_min < raw_max * 1e-14
+                    ):
+                        eigvals = np.clip(eigvals, eigen_min, eigen_max)
+                        eigvals = np.maximum(
+                            eigvals, float(np.max(eigvals)) * 1e-14
+                        )
+                        B = eigvecs
+                        C_raw = (B * eigvals) @ B.T
+                        C = 0.5 * (C_raw + C_raw.T)
+                    else:
+                        B = eigvecs
                     D = np.sqrt(eigvals)
-                    B = eigvecs
-                    C_raw = (B * eigvals) @ B.T
-                    C = 0.5 * (C_raw + C_raw.T)
+                    BD_T = (B * D).T
+                    B_div_D = B / D
+                last_eigen_iter = iteration
 
         convergence[iteration] = best_score
         if verbose:

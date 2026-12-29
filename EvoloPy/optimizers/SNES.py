@@ -68,6 +68,11 @@ def SNES(objf, lb, ub, dim, PopSize, iters, verbose=True):
     log_sigma = np.full(dim, math.log(init_std), dtype=float)
     best_pos = np.clip(lb + mean * span, lb, ub).copy()
 
+    u_full = _utility_weights(lam)
+    U_clipped = np.empty((lam, dim), dtype=float)
+    X = np.empty((lam, dim), dtype=float)
+    fitness = np.empty(lam, dtype=float)
+
     if verbose:
         print('SNES is optimizing  "' + objf.__name__ + '"')
 
@@ -77,10 +82,13 @@ def SNES(objf, lb, ub, dim, PopSize, iters, verbose=True):
     for iteration in range(iters):
         sigma = np.exp(log_sigma)
         S = np.random.standard_normal((lam, dim))
-        U_clipped = np.clip(mean + sigma * S, 0.0, 1.0)
-        X = np.clip(lb + U_clipped * span, lb, ub)
+        np.multiply(S, sigma, out=U_clipped)
+        U_clipped += mean
+        np.clip(U_clipped, 0.0, 1.0, out=U_clipped)
+        np.multiply(U_clipped, span, out=X)
+        X += lb
+        np.clip(X, lb, ub, out=X)
 
-        fitness = np.empty(lam, dtype=float)
         for i in range(lam):
             val = float(objf(X[i]))
             fitness[i] = val
@@ -90,11 +98,15 @@ def SNES(objf, lb, ub, dim, PopSize, iters, verbose=True):
 
         finite_idx = np.where(np.isfinite(fitness))[0]
         if finite_idx.size >= 2:
-            order = finite_idx[np.argsort(fitness[finite_idx])]
-            u = _utility_weights(order.size)
+            if finite_idx.size == lam:
+                order = np.argsort(fitness)
+                u = u_full
+            else:
+                order = finite_idx[np.argsort(fitness[finite_idx])]
+                u = _utility_weights(order.size)
             S_ord = S[order]
-            grad_mu = np.sum(u[:, np.newaxis] * S_ord, axis=0)
-            grad_M = np.sum(u[:, np.newaxis] * (S_ord * S_ord - 1.0), axis=0)
+            grad_mu = u @ S_ord
+            grad_M = u @ (S_ord * S_ord) - float(np.sum(u))
             mean = np.clip(mean + eta_mu * sigma * grad_mu, 0.0, 1.0)
             log_sigma = np.clip(
                 log_sigma + np.clip(0.5 * eta_sigma * grad_M, -1.0, 1.0),

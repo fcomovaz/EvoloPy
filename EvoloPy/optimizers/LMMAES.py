@@ -73,6 +73,19 @@ def LMMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
     M = np.zeros((m, dim), dtype=float)
     t_step = 0
 
+    proj = np.empty(lam, dtype=float)
+    tmp_outer = np.empty((lam, dim), dtype=float)
+    D_samples = np.empty((lam, dim), dtype=float)
+    U_raw = np.empty((lam, dim), dtype=float)
+    U_clipped = np.empty((lam, dim), dtype=float)
+    X = np.empty((lam, dim), dtype=float)
+    fitness = np.empty(lam, dtype=float)
+    one_minus_cd = 1.0 - c_d
+    one_minus_cc = (1.0 - c_c)[:, None]
+    sqrt_cc = np.sqrt(c_c * (2.0 - c_c))[:, None]
+    one_minus_cs = 1.0 - c_sigma
+    sqrt_cs = math.sqrt(c_sigma * (2.0 - c_sigma))
+
     if verbose:
         print('LMMAES is optimizing  "' + objf.__name__ + '"')
 
@@ -81,23 +94,29 @@ def LMMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
 
     for iteration in range(iters):
         Z = np.random.standard_normal((lam, dim))
-        D_samples = Z.copy()
+        np.copyto(D_samples, Z)
         for j in range(min(t_step, m)):
-            proj = D_samples @ M[j]
-            D_samples = (1.0 - c_d[j]) * D_samples + c_d[j] * np.outer(proj, M[j])
+            mj = M[j]
+            np.dot(D_samples, mj, out=proj)
+            D_samples *= one_minus_cd[j]
+            proj *= c_d[j]
+            np.multiply.outer(proj, mj, out=tmp_outer)
+            D_samples += tmp_outer
 
-        sample_norms = np.linalg.norm(D_samples, axis=1)
+        sample_norms = np.sqrt(np.einsum("ij,ij->i", D_samples, D_samples))
         excess = sample_norms > max_sample_norm
         if np.any(excess):
             D_samples[excess] *= (
                 max_sample_norm / sample_norms[excess]
             )[:, np.newaxis]
 
-        U_raw = mean + sigma * D_samples
-        U_clipped = np.clip(U_raw, 0.0, 1.0)
-        X = np.clip(lb + U_clipped * span, lb, ub)
+        np.multiply(D_samples, sigma, out=U_raw)
+        U_raw += mean
+        np.clip(U_raw, 0.0, 1.0, out=U_clipped)
+        np.multiply(U_clipped, span, out=X)
+        X += lb
+        np.clip(X, lb, ub, out=X)
 
-        fitness = np.empty(lam, dtype=float)
         for i in range(lam):
             val = float(objf(X[i]))
             fitness[i] = val
@@ -117,39 +136,37 @@ def LMMAES(objf, lb, ub, dim, PopSize, iters, verbose=True):
                 w = weights[:k] / np.sum(weights[:k])
                 mu_eff_cur = 1.0 / float(np.sum(w ** 2))
 
-            mean_old = mean.copy()
-            mean = np.clip(
-                np.sum(w[:, np.newaxis] * U_clipped[sel], axis=0), 0.0, 1.0
-            )
+            mean_old = mean
+            u_sel = U_clipped[sel]
+            mean = np.clip(w @ u_sel, 0.0, 1.0)
             sel_raw = U_raw[sel]
             clip_ratio = float(np.mean((sel_raw < 0.0) | (sel_raw > 1.0)))
             if clip_ratio > 0.15:
                 raw_step = sel_raw - mean_old
-                real_step = U_clipped[sel] - mean_old
+                real_step = u_sel - mean_old
                 nonzero = np.abs(raw_step) > 1e-12
                 safe_denom = np.where(nonzero, raw_step, 1.0)
                 step_ratio = np.where(nonzero, real_step / safe_denom, 1.0)
-                step_ratio = np.clip(step_ratio, 0.0, 1.0)
-                z_w = np.sum(w[:, np.newaxis] * (Z[sel] * step_ratio), axis=0)
+                np.clip(step_ratio, 0.0, 1.0, out=step_ratio)
+                z_w = w @ (Z[sel] * step_ratio)
             else:
-                z_w = np.sum(w[:, np.newaxis] * Z[sel], axis=0)
+                z_w = w @ Z[sel]
+            sqrt_mu_eff = math.sqrt(mu_eff_cur)
             p_sigma = (
-                (1.0 - c_sigma) * p_sigma
-                + math.sqrt(mu_eff_cur * c_sigma * (2.0 - c_sigma)) * z_w
+                one_minus_cs * p_sigma
+                + (sqrt_mu_eff * sqrt_cs) * z_w
             )
 
-            for j in range(m):
-                M[j] = (
-                    (1.0 - c_c[j]) * M[j]
-                    + math.sqrt(mu_eff_cur * c_c[j] * (2.0 - c_c[j])) * z_w
-                )
-                norm_j = float(np.linalg.norm(M[j]))
-                if norm_j > max_norm:
-                    M[j] *= max_norm / norm_j
+            M *= one_minus_cc
+            M += (sqrt_mu_eff * sqrt_cc) * z_w
+            norms = np.sqrt(np.einsum("ij,ij->i", M, M))
+            over = norms > max_norm
+            if np.any(over):
+                M[over] *= (max_norm / norms[over])[:, None]
 
             if not np.all(np.isfinite(M)) or not np.all(np.isfinite(p_sigma)):
-                M = np.zeros((m, dim), dtype=float)
-                p_sigma = np.zeros(dim, dtype=float)
+                M.fill(0.0)
+                p_sigma.fill(0.0)
 
             exp_arg = float(
                 np.clip(

@@ -1,152 +1,147 @@
 # -*- coding: utf-8 -*-
-"""
-Created on Wed May 11 17:06:34 2016
+"""Multi-Verse Optimizer (MVO).
 
-@author: hossam
+Reference:
+    S. Mirjalili, S. M. Mirjalili, and A. Hatamlou, "Multi-Verse Optimizer:
+    a nature-inspired algorithm for global optimization", Neural Computing
+    and Applications, vol. 27, pp. 495-513, 2016.
 """
-import random
-import numpy
-import time
+
 import math
-import sklearn
-from numpy import asarray
-from sklearn.preprocessing import normalize
+import time
+
+import numpy as np
+
 from EvoloPy.solution import solution
 
 
-def normr(Mat):
-    """normalize the columns of the matrix
-    B= normr(A) normalizes the row
-    the dtype of A is float"""
-    Mat = Mat.reshape(1, -1)
-    # Enforce dtype float
-    if Mat.dtype != "float":
-        Mat = asarray(Mat, dtype=float)
+def _as_bounds(bound, dim, name):
+    if np.isscalar(bound):
+        values = np.full(dim, float(bound), dtype=float)
+    else:
+        values = np.asarray(bound, dtype=float).reshape(-1)
+        if values.size == 1:
+            values = np.full(dim, float(values.item()), dtype=float)
+    if values.size != dim:
+        raise ValueError(
+            "{} must be a scalar or a sequence of length dim".format(name)
+        )
+    return values
 
-    # if statement to enforce dtype float
-    B = normalize(Mat, norm="l2", axis=1)
-    B = numpy.reshape(B, -1)
-    return B
+
+def normr(Mat):
+    """L2-normalize a 1-D vector (or flattened array) in pure NumPy."""
+    arr = np.asarray(Mat, dtype=float).reshape(-1)
+    norm = float(np.linalg.norm(arr))
+    if norm == 0.0 or not np.isfinite(norm):
+        return np.zeros_like(arr)
+    return arr / norm
 
 
 def randk(t):
     if (t % 2) == 0:
-        s = 0.25
-    else:
-        s = 0.75
-    return s
+        return 0.25
+    return 0.75
 
 
 def RouletteWheelSelection(weights):
-    accumulation = numpy.cumsum(weights)
-    p = random.random() * accumulation[-1]
-    chosen_index = -1
-    for index in range(0, len(accumulation)):
-        if accumulation[index] > p:
-            chosen_index = index
-            break
+    """Select an index proportionally to weights using cumulative sums."""
+    weights = np.asarray(weights, dtype=float).reshape(-1)
+    if weights.size == 0:
+        return -1
+    accumulation = np.cumsum(weights)
+    total = accumulation[-1]
+    if not np.isfinite(total) or total == 0.0:
+        return -1
+    p = np.random.random() * total
+    if np.all(weights >= 0.0):
+        idx = int(np.searchsorted(accumulation, p, side="right"))
+        return idx if idx < weights.size else -1
+    hits = np.flatnonzero(accumulation > p)
+    return int(hits[0]) if hits.size > 0 else -1
 
-    choice = chosen_index
 
-    return choice
+def MVO(objf, lb, ub, dim, PopSize, iters, verbose=True):
+    dim = int(dim)
+    N = int(PopSize)
+    Max_time = int(iters)
+    if dim < 1 or N < 1 or Max_time < 1:
+        raise ValueError("dim, PopSize, and iters must be positive")
 
+    lb = _as_bounds(lb, dim, "lb")
+    ub = _as_bounds(ub, dim, "ub")
+    if np.any(lb > ub):
+        raise ValueError("lb must be less than or equal to ub")
 
-def MVO(objf, lb, ub, dim, N, Max_time):
-
-    "parameters"
-    # dim=30
-    # lb=-100
-    # ub=100
-    WEP_Max = 1
+    WEP_Max = 1.0
     WEP_Min = 0.2
-    # Max_time=1000
-    # N=50
-    if not isinstance(lb, list):
-        lb = [lb] * dim
-    if not isinstance(ub, list):
-        ub = [ub] * dim
+    span = ub - lb
+    max_time_pow = math.pow(Max_time, 1.0 / 6.0)
 
-    Universes = numpy.zeros((N, dim))
-    for i in range(dim):
-        Universes[:, i] = numpy.random.uniform(0, 1, N) * (ub[i] - lb[i]) + lb[i]
+    Universes = np.random.uniform(0.0, 1.0, (N, dim)) * span + lb
+    np.clip(Universes, lb, ub, out=Universes)
 
-    Sorted_universes = numpy.copy(Universes)
+    Inflation_rates = np.full(N, float("inf"), dtype=float)
+    convergence = np.zeros(Max_time, dtype=float)
 
-    convergence = numpy.zeros(Max_time)
-
-    Best_universe = [0] * dim
+    Best_universe = Universes[0].copy()
     Best_universe_Inflation_rate = float("inf")
 
     s = solution()
 
-    Time = 1
-    ############################################
-    print('MVO is optimizing  "' + objf.__name__ + '"')
+    if verbose:
+        print('MVO is optimizing  "' + objf.__name__ + '"')
 
-    timerStart = time.time()
+    timer_start = time.time()
     s.startTime = time.strftime("%Y-%m-%d-%H-%M-%S")
-    while Time < Max_time + 1:
 
-        "Eq. (3.3) in the paper"
+    for Time in range(1, Max_time + 1):
+        # Eq. (3.3) in the paper
         WEP = WEP_Min + Time * ((WEP_Max - WEP_Min) / Max_time)
+        TDR = 1.0 - (math.pow(Time, 1.0 / 6.0) / max_time_pow)
 
-        TDR = 1 - (math.pow(Time, 1 / 6) / math.pow(Max_time, 1 / 6))
+        np.clip(Universes, lb, ub, out=Universes)
 
-        Inflation_rates = [0] * len(Universes)
+        for i in range(N):
+            rate = float(objf(Universes[i]))
+            Inflation_rates[i] = rate
+            if rate < Best_universe_Inflation_rate:
+                Best_universe_Inflation_rate = rate
+                Best_universe = Universes[i].copy()
 
-        for i in range(0, N):
-            for j in range(dim):
-                Universes[i, j] = numpy.clip(Universes[i, j], lb[j], ub[j])
+        sort_key = np.where(np.isnan(Inflation_rates), np.inf, Inflation_rates)
+        sorted_indexes = np.argsort(sort_key)
+        sorted_Inflation_rates = sort_key[sorted_indexes]
+        Sorted_universes = Universes[sorted_indexes]
 
-            Inflation_rates[i] = objf(Universes[i, :])
+        normalized_sorted_Inflation_rates = normr(sorted_Inflation_rates)
+        Universes[0] = Sorted_universes[0]
 
-            if Inflation_rates[i] < Best_universe_Inflation_rate:
+        if N > 1:
+            tail = Universes[1:]
+            tail_shape = (N - 1, dim)
 
-                Best_universe_Inflation_rate = Inflation_rates[i]
-                Best_universe = numpy.array(Universes[i, :])
-
-        sorted_Inflation_rates = numpy.sort(Inflation_rates)
-        sorted_indexes = numpy.argsort(Inflation_rates)
-
-        for newindex in range(0, N):
-            Sorted_universes[newindex, :] = numpy.array(
-                Universes[sorted_indexes[newindex], :]
+            # White-hole exchange (White_hole_index = 0 matches original MVO).
+            r1 = np.random.random(tail_shape)
+            wh_mask = r1 < normalized_sorted_Inflation_rates[1:, None]
+            np.copyto(
+                tail,
+                np.broadcast_to(Sorted_universes[0], tail_shape),
+                where=wh_mask,
             )
 
-        normalized_sorted_Inflation_rates = numpy.copy(normr(sorted_Inflation_rates))
-
-        Universes[0, :] = numpy.array(Sorted_universes[0, :])
-
-        for i in range(1, N):
-            Back_hole_index = i
-            for j in range(0, dim):
-                r1 = random.random()
-
-                if r1 < normalized_sorted_Inflation_rates[i]:
-                    White_hole_index = RouletteWheelSelection(-sorted_Inflation_rates)
-
-                    if White_hole_index == -1:
-                        White_hole_index = 0
-                    White_hole_index = 0
-                    Universes[Back_hole_index, j] = Sorted_universes[
-                        White_hole_index, j
-                    ]
-
-                r2 = random.random()
-
-                if r2 < WEP:
-                    r3 = random.random()
-                    if r3 < 0.5:
-                        Universes[i, j] = Best_universe[j] + TDR * (
-                            (ub[j] - lb[j]) * random.random() + lb[j]
-                        )  # random.uniform(0,1)+lb);
-                    if r3 > 0.5:
-                        Universes[i, j] = Best_universe[j] - TDR * (
-                            (ub[j] - lb[j]) * random.random() + lb[j]
-                        )  # random.uniform(0,1)+lb);
+            # Wormhole tunneling around Best_universe.
+            r2 = np.random.random(tail_shape)
+            worm_mask = r2 < WEP
+            r3 = np.random.random(tail_shape)
+            r4 = np.random.random(tail_shape)
+            sign = np.where(r3 < 0.5, 1.0, -1.0)
+            worm_pos = Best_universe + sign * (TDR * (span * r4 + lb))
+            np.copyto(tail, worm_pos, where=worm_mask)
 
         convergence[Time - 1] = Best_universe_Inflation_rate
-        if Time % 1 == 0:
+
+        if verbose:
             print(
                 [
                     "At iteration "
@@ -156,14 +151,19 @@ def MVO(objf, lb, ub, dim, N, Max_time):
                 ]
             )
 
-        Time = Time + 1
-    timerEnd = time.time()
+    timer_end = time.time()
     s.endTime = time.strftime("%Y-%m-%d-%H-%M-%S")
-    s.executionTime = timerEnd - timerStart
+    s.executionTime = timer_end - timer_start
     s.convergence = convergence
     s.optimizer = "MVO"
-    s.bestIndividual = Best_universe
-    s.best_score = Best_universe_Inflation_rate
     s.objfname = objf.__name__
+    s.bestIndividual = Best_universe.copy()
+    s.best_score = float(Best_universe_Inflation_rate)
+    s.best = s.best_score
+    s.lb = lb.copy()
+    s.ub = ub.copy()
+    s.dim = dim
+    s.popnum = N
+    s.maxiers = Max_time
 
     return s

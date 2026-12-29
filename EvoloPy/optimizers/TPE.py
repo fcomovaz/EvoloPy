@@ -39,29 +39,84 @@ def _compute_bandwidths(points, bw_floor, bw_ceil):
     return np.clip(bw, bw_floor, bw_ceil)
 
 
-def _log_parzen_density(candidates, centers, bandwidths, prior_weight):
+def _log_parzen_density(
+    candidates,
+    centers,
+    bandwidths,
+    prior_weight,
+    buf=None,
+    row_max_k=None,
+    m_buf=None,
+    tmp_sum=None,
+    out=None,
+    cand_T=None,
+):
     n_candidates, dim = candidates.shape
     n_centers = centers.shape[0]
-    log_density = np.zeros(n_candidates, dtype=float)
-    log_prior_term = math.log(prior_weight)
+    if out is None or out.shape[0] != n_candidates:
+        log_density = np.zeros(n_candidates, dtype=float)
+    else:
+        out.fill(0.0)
+        log_density = out
+
+    log_prior_term = np.float32(math.log(prior_weight))
     log_kernel_weight = math.log((1.0 - prior_weight) / n_centers)
     log_sqrt_2pi = 0.5 * math.log(2.0 * math.pi)
+    clamp_lo = np.float32(-40.0)
+
+    inv_neg2bw2 = (-0.5 / (bandwidths * bandwidths)).astype(np.float32)
+    log_const = (
+        (log_kernel_weight - log_sqrt_2pi) - np.log(bandwidths)
+    ).astype(np.float32)
+
+    if cand_T is None:
+        cand_T = np.ascontiguousarray(candidates.T, dtype=np.float32)
+    cent_T = np.ascontiguousarray(centers.T, dtype=np.float32)
+
+    if (
+        buf is None
+        or buf.shape != (n_candidates, n_centers)
+        or buf.dtype != np.float32
+    ):
+        buf = np.empty((n_candidates, n_centers), dtype=np.float32)
+    if (
+        row_max_k is None
+        or row_max_k.shape[0] != n_candidates
+        or row_max_k.dtype != np.float32
+    ):
+        row_max_k = np.empty(n_candidates, dtype=np.float32)
+    if (
+        m_buf is None
+        or m_buf.shape[0] != n_candidates
+        or m_buf.dtype != np.float32
+    ):
+        m_buf = np.empty(n_candidates, dtype=np.float32)
+    if (
+        tmp_sum is None
+        or tmp_sum.shape[0] != n_candidates
+        or tmp_sum.dtype != np.float32
+    ):
+        tmp_sum = np.empty(n_candidates, dtype=np.float32)
 
     for d in range(dim):
-        bw = bandwidths[d]
-        diff = (candidates[:, d:d + 1] - centers[:, d].reshape(1, -1)) / bw
-        log_kernels = (
-            log_kernel_weight
-            - log_sqrt_2pi
-            - math.log(bw)
-            - 0.5 * (diff ** 2)
-        )
-        prior_col = np.full((n_candidates, 1), log_prior_term, dtype=float)
-        log_terms = np.hstack((log_kernels, prior_col))
-        row_max = np.max(log_terms, axis=1, keepdims=True)
-        log_density += row_max[:, 0] + np.log(
-            np.sum(np.exp(log_terms - row_max), axis=1)
-        )
+        np.subtract(cand_T[d][:, None], cent_T[d][None, :], out=buf)
+        np.multiply(buf, buf, out=buf)
+        np.multiply(buf, inv_neg2bw2[d], out=buf)
+        np.maximum.reduce(buf, axis=1, out=row_max_k)
+        c_d = log_const[d]
+        np.add(row_max_k, c_d, out=row_max_k)
+        np.maximum(row_max_k, log_prior_term, out=m_buf)
+        np.subtract(c_d, m_buf, out=row_max_k)
+        np.add(buf, row_max_k[:, None], out=buf)
+        np.maximum(buf, clamp_lo, out=buf)
+        np.exp(buf, out=buf)
+        np.add.reduce(buf, axis=1, out=tmp_sum)
+        np.subtract(log_prior_term, m_buf, out=row_max_k)
+        np.exp(row_max_k, out=row_max_k)
+        np.add(tmp_sum, row_max_k, out=tmp_sum)
+        np.log(tmp_sum, out=tmp_sum)
+        log_density += m_buf
+        log_density += tmp_sum
 
     return log_density
 
@@ -91,8 +146,20 @@ def TPE(objf, lb, ub, dim, PopSize, iters, verbose=True):
 
     init_u = np.random.uniform(0.0, 1.0, (PopSize, dim))
     best_pos = np.clip(lb + np.clip(init_u[0], 0.0, 1.0) * span, lb, ub).copy()
-    hist_u = []
-    hist_y = []
+
+    buf_cap = max_history + PopSize
+    hist_u = np.empty((buf_cap, dim), dtype=float)
+    hist_y = np.empty(buf_cap, dtype=float)
+    n_hist = 0
+
+    dim_arange = np.arange(dim)
+    row_max_k = np.empty(n_candidates, dtype=np.float32)
+    m_buf = np.empty(n_candidates, dtype=np.float32)
+    tmp_sum = np.empty(n_candidates, dtype=np.float32)
+    log_l = np.empty(n_candidates, dtype=float)
+    log_g = np.empty(n_candidates, dtype=float)
+    parzen_buf_l = None
+    parzen_buf_g = None
 
     if verbose:
         print('TPE is optimizing  "' + objf.__name__ + '"')
@@ -101,43 +168,84 @@ def TPE(objf, lb, ub, dim, PopSize, iters, verbose=True):
     s.startTime = time.strftime("%Y-%m-%d-%H-%M-%S")
 
     for iteration in range(iters):
-        if iteration == 0 or len(hist_y) < n_startup:
+        if iteration == 0 or n_hist < n_startup:
             if iteration == 0:
                 batch_u = init_u
             else:
                 batch_u = np.random.uniform(0.0, 1.0, (PopSize, dim))
         else:
-            obs_u = np.asarray(hist_u, dtype=float)
-            obs_y = np.asarray(hist_y, dtype=float)
-            n = obs_y.size
-            order = np.argsort(obs_y)
+            obs_u = hist_u[:n_hist]
+            obs_y = hist_y[:n_hist]
+            n = n_hist
             n_good = min(n - 1, max(2, int(gamma_quantile * n)))
-            good_u = obs_u[order[:n_good]]
-            bad_u = obs_u[order[n_good:]]
+            part = np.argpartition(obs_y, n_good)
+            good_u = obs_u[part[:n_good]]
+            bad_u = obs_u[part[n_good:]]
 
             bw_l = _compute_bandwidths(good_u, bw_floor, bw_ceil)
             bw_g = _compute_bandwidths(bad_u, bw_floor, bw_ceil)
 
-            candidates_u = np.empty((n_candidates, dim), dtype=float)
             n_good_actual = good_u.shape[0]
-            for d in range(dim):
-                use_prior = (
-                    np.random.uniform(0.0, 1.0, n_candidates) < prior_weight
-                )
-                comp_idx = np.random.randint(
-                    0, n_good_actual, size=n_candidates
-                )
-                samples = good_u[comp_idx, d] + np.random.normal(
-                    0.0, bw_l[d], size=n_candidates
-                )
-                prior_samples = np.random.uniform(0.0, 1.0, size=n_candidates)
-                samples[use_prior] = prior_samples[use_prior]
-                candidates_u[:, d] = np.clip(samples, 0.0, 1.0)
+            n_bad_actual = bad_u.shape[0]
+            comp_idx = np.random.randint(
+                0, n_good_actual, size=(n_candidates, dim)
+            )
+            candidates_u = good_u[comp_idx, dim_arange]
+            candidates_u += np.random.standard_normal(
+                (n_candidates, dim)
+            ) * bw_l
+            use_prior = np.random.random((n_candidates, dim)) < prior_weight
+            n_prior = int(np.count_nonzero(use_prior))
+            if n_prior > 0:
+                candidates_u[use_prior] = np.random.random(n_prior)
+            np.clip(candidates_u, 0.0, 1.0, out=candidates_u)
 
-            scores = _log_parzen_density(
-                candidates_u, good_u, bw_l, prior_weight
-            ) - _log_parzen_density(candidates_u, bad_u, bw_g, prior_weight)
-            top_idx = np.argsort(scores)[::-1][:PopSize]
+            if (
+                parzen_buf_l is None
+                or parzen_buf_l.shape != (n_candidates, n_good_actual)
+            ):
+                parzen_buf_l = np.empty(
+                    (n_candidates, n_good_actual), dtype=np.float32
+                )
+            if (
+                parzen_buf_g is None
+                or parzen_buf_g.shape != (n_candidates, n_bad_actual)
+            ):
+                parzen_buf_g = np.empty(
+                    (n_candidates, n_bad_actual), dtype=np.float32
+                )
+
+            cand_T = np.ascontiguousarray(candidates_u.T, dtype=np.float32)
+            _log_parzen_density(
+                candidates_u,
+                good_u,
+                bw_l,
+                prior_weight,
+                buf=parzen_buf_l,
+                row_max_k=row_max_k,
+                m_buf=m_buf,
+                tmp_sum=tmp_sum,
+                out=log_l,
+                cand_T=cand_T,
+            )
+            _log_parzen_density(
+                candidates_u,
+                bad_u,
+                bw_g,
+                prior_weight,
+                buf=parzen_buf_g,
+                row_max_k=row_max_k,
+                m_buf=m_buf,
+                tmp_sum=tmp_sum,
+                out=log_g,
+                cand_T=cand_T,
+            )
+            scores = log_l
+            scores -= log_g
+            if n_candidates > PopSize:
+                top_idx = np.argpartition(scores, -PopSize)[-PopSize:]
+            else:
+                top_idx = np.arange(n_candidates)
             batch_u = candidates_u[top_idx]
 
         batch_x = np.clip(lb + np.clip(batch_u, 0.0, 1.0) * span, lb, ub)
@@ -145,20 +253,39 @@ def TPE(objf, lb, ub, dim, PopSize, iters, verbose=True):
         for i in range(PopSize):
             fitness = float(objf(batch_x[i]))
             if np.isfinite(fitness):
-                hist_u.append(batch_u[i].copy())
-                hist_y.append(fitness)
+                if n_hist >= buf_cap:
+                    y_view = hist_y[:n_hist]
+                    n_best = max_history // 2
+                    n_recent = max_history - n_best
+                    best_idx = np.argpartition(y_view, n_best)[:n_best]
+                    keep_mask = np.zeros(n_hist, dtype=bool)
+                    keep_mask[best_idx] = True
+                    keep_mask[n_hist - n_recent:] = True
+                    keep_idx = np.flatnonzero(keep_mask)
+                    new_n = keep_idx.size
+                    hist_u[:new_n] = hist_u[keep_idx]
+                    hist_y[:new_n] = hist_y[keep_idx]
+                    n_hist = new_n
+                hist_u[n_hist] = batch_u[i]
+                hist_y[n_hist] = fitness
+                n_hist += 1
                 if fitness < best_score:
                     best_score = fitness
                     best_pos = batch_x[i].copy()
 
-        if len(hist_y) > max_history:
+        if n_hist > max_history:
+            y_view = hist_y[:n_hist]
             n_best = max_history // 2
             n_recent = max_history - n_best
-            best_idx = np.argsort(np.asarray(hist_y, dtype=float))[:n_best]
-            recent_idx = np.arange(len(hist_y) - n_recent, len(hist_y))
-            keep_idx = np.sort(np.unique(np.concatenate((best_idx, recent_idx))))
-            hist_u = [hist_u[idx] for idx in keep_idx]
-            hist_y = [hist_y[idx] for idx in keep_idx]
+            best_idx = np.argpartition(y_view, n_best)[:n_best]
+            keep_mask = np.zeros(n_hist, dtype=bool)
+            keep_mask[best_idx] = True
+            keep_mask[n_hist - n_recent:] = True
+            keep_idx = np.flatnonzero(keep_mask)
+            new_n = keep_idx.size
+            hist_u[:new_n] = hist_u[keep_idx]
+            hist_y[:new_n] = hist_y[keep_idx]
+            n_hist = new_n
 
         convergence[iteration] = best_score
         if verbose:

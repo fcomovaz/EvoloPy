@@ -1,132 +1,139 @@
 # -*- coding: utf-8 -*-
-"""
-Created on Mon May 16 14:19:49 2016
+"""Whale Optimization Algorithm (WOA).
 
-@author: hossam
+Reference:
+    S. Mirjalili and A. Lewis, "The Whale Optimization Algorithm",
+    Advances in Engineering Software, vol. 95, pp. 51-67, 2016.
 """
-import random
-import numpy
+
 import math
-from EvoloPy.solution import solution
 import time
 
+import numpy as np
 
-def WOA(objf, lb, ub, dim, SearchAgents_no, Max_iter):
+from EvoloPy.solution import solution
 
-    # dim=30
-    # SearchAgents_no=50
-    # lb=-100
-    # ub=100
-    # Max_iter=500
-    if not isinstance(lb, list):
-        lb = [lb] * dim
-    if not isinstance(ub, list):
-        ub = [ub] * dim
 
-    # initialize position vector and score for the leader
-    Leader_pos = numpy.zeros(dim)
-    Leader_score = float("inf")  # change this to -inf for maximization problems
-
-    # Initialize the positions of search agents
-    Positions = numpy.zeros((SearchAgents_no, dim))
-    for i in range(dim):
-        Positions[:, i] = (
-            numpy.random.uniform(0, 1, SearchAgents_no) * (ub[i] - lb[i]) + lb[i]
+def _as_bounds(bound, dim, name):
+    if np.isscalar(bound):
+        values = np.full(dim, float(bound), dtype=float)
+    else:
+        values = np.asarray(bound, dtype=float).reshape(-1)
+        if values.size == 1:
+            values = np.full(dim, float(values.item()), dtype=float)
+    if values.size != dim:
+        raise ValueError(
+            "{} must be a scalar or a sequence of length dim".format(name)
         )
+    return values
 
-    # Initialize convergence
-    convergence_curve = numpy.zeros(Max_iter)
 
-    ############################
+def WOA(objf, lb, ub, dim, PopSize, iters, verbose=True):
+    dim = int(dim)
+    SearchAgents_no = int(PopSize)
+    Max_iter = int(iters)
+    if dim < 1 or SearchAgents_no < 1 or Max_iter < 1:
+        raise ValueError("dim, PopSize, and iters must be positive")
+
+    lb = _as_bounds(lb, dim, "lb")
+    ub = _as_bounds(ub, dim, "ub")
+    if np.any(lb > ub):
+        raise ValueError("lb must be less than or equal to ub")
+
+    Positions = (
+        np.random.uniform(0.0, 1.0, (SearchAgents_no, dim)) * (ub - lb) + lb
+    )
+    np.clip(Positions, lb, ub, out=Positions)
+
+    Leader_pos = Positions[0].copy()
+    Leader_score = float("inf")
+
+    convergence_curve = np.zeros(Max_iter, dtype=float)
+    b = 1.0
+    two_pi = 2.0 * math.pi
+    col_idx = np.arange(dim)[None, :]
+
     s = solution()
 
-    print('WOA is optimizing  "' + objf.__name__ + '"')
+    if verbose:
+        print('WOA is optimizing  "' + objf.__name__ + '"')
 
-    timerStart = time.time()
+    timer_start = time.time()
     s.startTime = time.strftime("%Y-%m-%d-%H-%M-%S")
-    ############################
 
-    t = 0  # Loop counter
+    for t in range(Max_iter):
+        np.clip(Positions, lb, ub, out=Positions)
 
-    # Main loop
-    while t < Max_iter:
-        for i in range(0, SearchAgents_no):
-
-            # Return back the search agents that go beyond the boundaries of the search space
-
-            # Positions[i,:]=checkBounds(Positions[i,:],lb,ub)
-            for j in range(dim):
-                Positions[i, j] = numpy.clip(Positions[i, j], lb[j], ub[j])
-
-            # Calculate objective function for each search agent
-            fitness = objf(Positions[i, :])
-
-            # Update the leader
-            if fitness < Leader_score:  # Change this to > for maximization problem
+        for i in range(SearchAgents_no):
+            fitness = float(objf(Positions[i]))
+            if fitness < Leader_score:
                 Leader_score = fitness
-                # Update alpha
-                Leader_pos = Positions[
-                    i, :
-                ].copy()  # copy current whale position into the leader position
+                Leader_pos = Positions[i].copy()
 
-        a = 2 - t * ((2) / Max_iter)
-        # a decreases linearly fron 2 to 0 in Eq. (2.3)
+        # a decreases linearly from 2 to 0 in Eq. (2.3)
+        a = 2.0 - t * (2.0 / Max_iter)
+        # a2 linearly decreases from -1 to -2 to calculate l in Eq. (3.12)
+        a2 = -1.0 + t * (-1.0 / Max_iter)
 
-        # a2 linearly decreases from -1 to -2 to calculate t in Eq. (3.12)
-        a2 = -1 + t * ((-1) / Max_iter)
+        pos_old = Positions.copy()
+        r1 = np.random.random((SearchAgents_no, 1))
+        r2 = np.random.random((SearchAgents_no, 1))
+        l_param = (a2 - 1.0) * np.random.random((SearchAgents_no, 1)) + 1.0
+        p = np.random.random((SearchAgents_no, 1))
 
-        # Update the Position of search agents
-        for i in range(0, SearchAgents_no):
-            r1 = random.random()  # r1 is a random number in [0,1]
-            r2 = random.random()  # r2 is a random number in [0,1]
+        A = 2.0 * a * r1 - a  # Eq. (2.3)
+        C = 2.0 * r2  # Eq. (2.4)
 
-            A = 2 * a * r1 - a  # Eq. (2.3) in the paper
-            C = 2 * r2  # Eq. (2.4) in the paper
+        spiral = (p >= 0.5).ravel()
+        abs_A = np.abs(A).ravel()
+        encircle = (~spiral) & (abs_A < 1.0)
+        search = (~spiral) & (abs_A >= 1.0)
 
-            b = 1
-            #  parameters in Eq. (2.5)
-            l = (a2 - 1) * random.random() + 1  #  parameters in Eq. (2.5)
+        if np.any(spiral):
+            l_s = l_param[spiral]
+            dist = np.abs(Leader_pos - pos_old[spiral])
+            Positions[spiral] = (
+                dist * np.exp(b * l_s) * np.cos(l_s * two_pi) + Leader_pos
+            )
 
-            p = random.random()  # p in Eq. (2.6)
+        if np.any(encircle):
+            d_leader = np.abs(C[encircle] * Leader_pos - pos_old[encircle])
+            Positions[encircle] = Leader_pos - A[encircle] * d_leader
 
-            for j in range(0, dim):
-
-                if p < 0.5:
-                    if abs(A) >= 1:
-                        rand_leader_index = math.floor(
-                            SearchAgents_no * random.random()
-                        )
-                        X_rand = Positions[rand_leader_index, :]
-                        D_X_rand = abs(C * X_rand[j] - Positions[i, j])
-                        Positions[i, j] = X_rand[j] - A * D_X_rand
-
-                    elif abs(A) < 1:
-                        D_Leader = abs(C * Leader_pos[j] - Positions[i, j])
-                        Positions[i, j] = Leader_pos[j] - A * D_Leader
-
-                elif p >= 0.5:
-
-                    distance2Leader = abs(Leader_pos[j] - Positions[i, j])
-                    # Eq. (2.5)
-                    Positions[i, j] = (
-                        distance2Leader * math.exp(b * l) * math.cos(l * 2 * math.pi)
-                        + Leader_pos[j]
-                    )
+        if np.any(search):
+            n_search = int(np.sum(search))
+            rand_idx = np.random.randint(
+                0, SearchAgents_no, size=(n_search, dim)
+            )
+            x_rand = pos_old[rand_idx, col_idx]
+            d_rand = np.abs(C[search] * x_rand - pos_old[search])
+            Positions[search] = x_rand - A[search] * d_rand
 
         convergence_curve[t] = Leader_score
-        if t % 1 == 0:
-            print(
-                ["At iteration " + str(t) + " the best fitness is " + str(Leader_score)]
-            )
-        t = t + 1
 
-    timerEnd = time.time()
+        if verbose:
+            print(
+                [
+                    "At iteration "
+                    + str(t)
+                    + " the best fitness is "
+                    + str(Leader_score)
+                ]
+            )
+
+    timer_end = time.time()
     s.endTime = time.strftime("%Y-%m-%d-%H-%M-%S")
-    s.executionTime = timerEnd - timerStart
+    s.executionTime = timer_end - timer_start
     s.convergence = convergence_curve
     s.optimizer = "WOA"
     s.objfname = objf.__name__
-    s.best_score = Leader_score
-    s.bestIndividual = Leader_pos
+    s.bestIndividual = Leader_pos.copy()
+    s.best_score = float(Leader_score)
+    s.best = s.best_score
+    s.lb = lb.copy()
+    s.ub = ub.copy()
+    s.dim = dim
+    s.popnum = SearchAgents_no
+    s.maxiers = Max_iter
 
     return s
